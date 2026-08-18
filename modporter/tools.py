@@ -18,6 +18,7 @@ downloaded code via `java -jar`, so integrity-checking it is not optional.
 from __future__ import annotations
 
 import hashlib
+import os
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,6 +54,7 @@ class ToolSpec:
 
 FORGE_MAVEN = "https://maven.minecraftforge.net"
 FABRIC_MAVEN = "https://maven.fabricmc.net"
+MAVEN_CENTRAL = "https://repo1.maven.org/maven2"
 
 TOOL_SPECS: dict[str, ToolSpec] = {
     "mergetool": ToolSpec(FORGE_MAVEN, "net.minecraftforge", "mergetool", "1.2.3", "fatjar"),
@@ -63,7 +65,35 @@ TOOL_SPECS: dict[str, ToolSpec] = {
         FORGE_MAVEN, "net.minecraftforge", "ForgeAutoRenamingTool", "1.1.2", "all"
     ),
     "tiny-remapper": ToolSpec(FABRIC_MAVEN, "net.fabricmc", "tiny-remapper", "0.14.0", "fat"),
+    # Needs a Java 17+ runtime to *execute* — our other tools run fine on
+    # the ancient JRE 8 this dev machine happens to have, but Vineflower's
+    # own class files are compiled to a newer bytecode target. See
+    # find_local_jdk_java() / decompile.py for how that's handled.
+    "vineflower": ToolSpec(MAVEN_CENTRAL, "org.vineflower", "vineflower", "1.12.0"),
 }
+
+DEFAULT_JDK_DIR = Path(__file__).resolve().parent.parent / "jdk"
+
+
+def find_local_jdk_java(major_version: int, jdk_dir: Path = DEFAULT_JDK_DIR) -> Path | None:
+    """Looks for a locally-extracted portable JDK matching the given major
+    version under jdk_dir (e.g. jdk/jdk-17.0.20+8/, from a manual Temurin
+    zip extraction — see README), and returns the path to its java
+    executable, or None if nothing matching is there. Deliberately doesn't
+    fall back to searching PATH/JAVA_HOME: this project's other tools rely
+    on a specific already-working `java` on PATH (which may be an old JRE),
+    so callers that need a newer runtime should be explicit about it rather
+    than risk silently picking up the wrong one."""
+    if not jdk_dir.exists():
+        return None
+    prefix = f"jdk-{major_version}."
+    exe_name = "java.exe" if os.name == "nt" else "java"
+    for entry in sorted(jdk_dir.iterdir()):
+        if entry.is_dir() and entry.name.startswith(prefix):
+            candidate = entry / "bin" / exe_name
+            if candidate.exists():
+                return candidate
+    return None
 
 
 def _sha1(data: bytes) -> str:
@@ -106,9 +136,13 @@ def run_tool(
     tools_dir: Path = DEFAULT_TOOLS_DIR,
     *,
     check: bool = True,
+    java_executable: str | Path = "java",
     **subprocess_kwargs,
 ) -> subprocess.CompletedProcess:
-    """Ensures the tool is downloaded, then runs `java -jar <tool> <args>`."""
+    """Ensures the tool is downloaded, then runs `<java_executable> -jar
+    <tool> <args>`. Defaults to whatever `java` resolves to on PATH; pass an
+    explicit path (see find_local_jdk_java) for tools needing a specific
+    runtime version, like Vineflower needing 17+."""
     jar_path = ensure_tool(name, tools_dir)
-    cmd = ["java", "-jar", str(jar_path), *args]
+    cmd = [str(java_executable), "-jar", str(jar_path), *args]
     return subprocess.run(cmd, check=check, capture_output=True, text=True, **subprocess_kwargs)
