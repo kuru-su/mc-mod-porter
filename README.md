@@ -99,14 +99,16 @@ regressions on AppleSkin too — no regression, and a small bonus improvement
 (58→56) since it has Mixin self-casts as well.
 
 **Does it work for all versions? No — and the failure mode matters more
-than a yes/no.** Tested the same Lithium jar against three targets to
-separate "the toolchain breaks" from "the API genuinely changed":
+than a yes/no.** Tested the same Lithium jar against several targets to
+separate "the toolchain breaks" from "the API genuinely changed" — numbers
+below are exact counts, verified after fixing a real error-counting bug
+(see below the table):
 
 | Target | Result | Why |
 |---|---|---|
 | 1.16.4 (trivial hop) | 14 errors | genuine remaining gaps, not toolchain issues |
-| 1.17.1 (crosses Java 8→16 minimum) | ~14-ish, same shape | the Java version bump itself wasn't the problem |
-| 1.18.2 / 1.20.1 (cross the 1.18 world-gen rewrite) | 200 errors, ~identical between the two | Mojang rewrote the biome/world-layer system once at 1.18 and it's stayed shaped that way since — the tool correctly reports this rather than guessing at a fix |
+| 1.18.2 (crosses the 1.18 world-gen rewrite) | 393 errors | Mojang rewrote the biome/world-layer system once at 1.18 |
+| 1.20.1 (further past that rewrite) | 450 errors | same rewrite's shape, plus some additional 1.19/1.20 drift |
 
 So: the pipeline itself (remap → decompile → scaffold → compile → report)
 held up fine across every target tried, including ones that needed real
@@ -114,6 +116,34 @@ toolchain adjustments during development (see JDK 17 vs 21 above). What
 *doesn't* scale automatically is coverage for large, one-time API rewrites
 — exactly what the rule-set is for, and exactly why it's meant to grow from
 real findings rather than be built speculatively.
+
+**Tested against a closed-source mod too** — Xaero's Minimap ("All Rights
+Reserved", no public source, 717 classes — kept strictly local for this
+technical test, never redistributed). Confirms the pipeline works
+identically regardless of source availability: it only ever operates on the
+compiled `.jar` — `remap`/`decompile`/`scaffold`/`compile` never fetch or
+need a GitHub repo. (The AppleSkin/Lithium source browsing earlier in this
+project's history was purely to *validate our own output*, not something
+the pipeline itself relies on.)
+
+It surfaced a genuinely new failure category, though: this mod declares a
+dependency on *another mod* (`xaerolib`, a shared library, not bundled in
+the jar) — `depends: {"xaerolib": ">=1.0", ...}`. Our scaffold only adds
+Minecraft/Fabric API/Loader as dependencies, so compiling without that
+library cascades into thousands of "cannot find symbol" errors having
+nothing to do with version porting. Left unfixed (added as a known gap,
+not a rushed fix) — the correct behavior is adding a `--extra-dependency`
+mechanism, not guessing.
+
+That test also caught a real accuracy bug worth calling out here directly:
+the first count reported for this mod was "200 errors", capped by javac's
+default `-Xmaxerrs` and Gradle's habit of reprinting a failed task's error
+list twice in its console output (once live, once in the failure summary).
+The *true* count was **4,254** — 22x higher. Fixed by deduping on
+(file, line, message) and raising `-Xmaxerrs` in the generated project.
+Re-checked Lithium's earlier "200" too — the real count there was 393, not
+200. Worth remembering: an error count from this tool is only as honest as
+the reporting underneath it, and that's now been checked, not assumed.
 
 Forge's equivalent pipeline (SRG↔official bridging) was validated manually in
 an earlier session against the same mod but isn't formalized into module code

@@ -49,14 +49,19 @@ _JAVAC_ERROR_RE = re.compile(r"^(?P<file>.+?):(?P<line>\d+): error: (?P<message>
 
 
 def _parse_javac_errors(output: str) -> list[CompileError]:
-    errors = []
+    # Gradle's console reprints a failed task's error output in its final
+    # "* What went wrong" summary as well as the live task log — found by
+    # comparing counts against javac's own "N errors" line, which disagreed
+    # with our parsed count on a real large port. Dedupe on (file, line,
+    # message) so the same real error reported twice doesn't look like two
+    # different problems.
+    seen: dict[tuple[str, int, str], CompileError] = {}
     for line in output.splitlines():
         m = _JAVAC_ERROR_RE.match(line)
         if m:
-            errors.append(
-                CompileError(file=m.group("file"), line=int(m.group("line")), message=m.group("message"))
-            )
-    return errors
+            key = (m.group("file"), int(m.group("line")), m.group("message"))
+            seen.setdefault(key, CompileError(file=key[0], line=key[1], message=key[2]))
+    return list(seen.values())
 
 
 def compile_project(

@@ -24,6 +24,13 @@ def test_build_gradle_always_has_core_sections():
         assert "mappings \"net.fabricmc:yarn:" in text
 
 
+def test_build_gradle_raises_javac_error_cap():
+    # javac's default -Xmaxerrs (100) hides how broken a large port really
+    # is — found on a real mod where the true error count was truncated.
+    text = _build_gradle_text(None)
+    assert "-Xmaxerrs" in text
+
+
 def test_scaffold_detects_access_widener_in_decompiled_source(tmp_path, monkeypatch):
     # Regression test for the real finding: an access widener present in
     # the decompiled source tree must end up referenced in build.gradle,

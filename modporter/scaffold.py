@@ -232,6 +232,9 @@ dependencies {{
 
 tasks.withType(JavaCompile).configureEach {{
 \tit.options.encoding = "UTF-8"
+\t// javac's default -Xmaxerrs is 100 — too low for a badly-broken port to
+\t// show its true scope, found by hitting exactly that cap on a real mod.
+\tit.options.compilerArgs << "-Xmaxerrs" << "10000"
 }}
 """
 

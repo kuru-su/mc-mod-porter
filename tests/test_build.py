@@ -39,6 +39,16 @@ def test_parse_javac_errors_extracts_file_line_message():
     assert errors[1].line == 76
 
 
+def test_parse_javac_errors_dedupes_gradle_double_printed_errors():
+    # Regression test: Gradle reprints a failed task's error lines in its
+    # final "* What went wrong" summary as well as the live task log — found
+    # on a real large port where the parsed count (200) didn't match javac's
+    # own "100 errors" summary line.
+    doubled = SAMPLE_JAVAC_OUTPUT + "\n* What went wrong:\n" + SAMPLE_JAVAC_OUTPUT
+    errors = _parse_javac_errors(doubled)
+    assert len(errors) == 2
+
+
 def test_parse_javac_errors_ignores_warnings_and_non_error_lines():
     text = "warning: something\nBUILD FAILED in 5s\n> Task :compileJava\n"
     assert _parse_javac_errors(text) == []
