@@ -66,8 +66,10 @@ babysitting for the mechanical parts" — proven true for Fabric.
 Forge's equivalent pipeline (SRG↔official bridging) was validated manually in
 an earlier session against the same mod but isn't formalized into module code
 yet. Not yet built: the breaking-change rule-set that would auto-fix errors
-like the two found above, and a CLI wiring the modules together into
-`modporter port`.
+like the two found above.
+
+The whole Fabric pipeline is now wired up as a single CLI command,
+`modporter port`, not just a Python API — see Usage below.
 
 ## Requirements
 
@@ -88,27 +90,33 @@ like the two found above, and a CLI wiring the modules together into
 
 ```bash
 python -m modporter inspect path/to/mod.jar
+python -m modporter port path/to/mod.jar --to 1.16.5
 ```
 
-The rest of the pipeline is real, tested code but doesn't have CLI
-subcommands wired up yet — see module docstrings/tests for the current
-Python API:
+`port` runs the whole pipeline (remap → decompile → scaffold → compile
+attempt) and prints a structured report; on failure the scaffolded project
+is left in place (`<modid>-<version>-port/` by default, or `--output-dir`)
+for manual fixes. Fabric only for now — a Forge jar is rejected with a clear
+message rather than silently mishandled.
+
+For finer control, or to script something the CLI doesn't expose yet, the
+same pipeline is available as a Python API:
 
 ```python
 from pathlib import Path
-from modporter.remap import remap_fabric_mod_to_named
+from modporter.remap import port_fabric_mod_source
 from modporter.decompile import decompile_jar
-from modporter.scaffold import scaffold_fabric_project
+from modporter.scaffold import scaffold_fabric_project, latest_fabric_api_version_for
 from modporter.build import compile_project
 
-report = remap_fabric_mod_to_named(Path("MyMod.jar"), "1.15.2")
+report = port_fabric_mod_source(Path("MyMod.jar"), "1.16.5")
 print(report.summary_line())
 
 decompile_jar(report.output_jar, Path("out/MyMod-src"))
 
 scaffold_fabric_project(
     Path("out/MyMod-1.16.5"), mod_id="mymod", minecraft_version="1.16.5",
-    fabric_api_version="0.34.2+1.16",  # find the right one for your target version
+    fabric_api_version=latest_fabric_api_version_for("1.16.5"),
     decompiled_source_dir=Path("out/MyMod-src"),
 )
 
@@ -122,7 +130,7 @@ for e in build_report.errors:
 
 ```
 modporter/          the tool itself (Python package)
-  cli.py             entrypoint (currently just `inspect`)
+  cli.py             entrypoint (`inspect`, `port` — Fabric only so far)
   jarinfo.py         loader/version/modid detection (no network)
   net.py             shared fetch-with-disk-cache helpers
   mappings.py        Mojang official mappings (obf<->human) + vanilla jar fetch

@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import shutil
 from pathlib import Path
+from urllib.parse import quote
 
 from modporter import fabric_mappings, mappings
 from modporter.net import fetch_bytes, fetch_json
@@ -44,6 +45,36 @@ def latest_stable_fabric_loader_version(cache_dir: Path = mappings.DEFAULT_CACHE
     stable = [v for v in data if v.get("stable")]
     chosen = stable[0] if stable else data[0]
     return chosen["version"]
+
+
+class FabricApiVersionUnavailable(Exception):
+    """Raised when Modrinth has no fabric-api release for the target
+    version. Not every mod needs fabric-api at all — callers that know
+    their mod doesn't (see remap.py's Mixin/import-scanning territory for
+    how you'd check) can skip calling this and pass None/"" through."""
+
+
+def latest_fabric_api_version_for(
+    minecraft_version_id: str, cache_dir: Path = mappings.DEFAULT_CACHE_DIR
+) -> str:
+    """Looks up a fabric-api release compatible with the target MC version
+    via Modrinth's public API (fabric-api isn't part of FabricMC's own meta
+    API — it's versioned/distributed like any other mod). Returns the
+    newest matching release's version string, e.g. '0.42.0+1.16'."""
+    game_versions_param = quote(f'["{minecraft_version_id}"]')
+    loaders_param = quote('["fabric"]')
+    url = (
+        "https://api.modrinth.com/v2/project/fabric-api/version"
+        f"?game_versions={game_versions_param}&loaders={loaders_param}"
+    )
+    cache_path = cache_dir / "fabric" / f"fabric-api-versions-{minecraft_version_id}.json"
+    data = fetch_json(url, cache_path)
+    if not data:
+        raise FabricApiVersionUnavailable(
+            f"No fabric-api release found for Minecraft {minecraft_version_id} on Modrinth. "
+            "If the mod doesn't actually need fabric-api, scaffold without it."
+        )
+    return data[0]["version_number"]
 
 
 def _write_gradle_wrapper(project_dir: Path, cache_dir: Path) -> None:
