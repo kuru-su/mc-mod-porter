@@ -129,9 +129,16 @@ def remap_fabric_mod_to_named(
     output_path: Path | None = None,
 ) -> RemapReport:
     """Remaps a Fabric mod jar from Intermediary names to Yarn's
-    human-readable names for the given MC version. Returns a report with
-    before/after symbol summaries rather than just the output path, so
-    callers can see how completely it resolved instead of assuming."""
+    human-readable names *for the given MC version's Yarn mapping*. Returns
+    a report with before/after symbol summaries rather than just the output
+    path, so callers can see how completely it resolved instead of assuming.
+
+    Important: version_id controls which mapping gets applied, not which
+    version the mod jar was originally built for — and those can usefully
+    differ. See port_fabric_mod_source() below for why passing the *target*
+    porting version here (not the mod's original version) is usually the
+    better default when porting, not just inspecting.
+    """
     mod_jar_path = Path(mod_jar_path)
     before = summarize_jar_symbols(mod_jar_path)
 
@@ -159,3 +166,41 @@ def remap_fabric_mod_to_named(
 
     after = summarize_jar_symbols(output_path)
     return RemapReport(output_jar=output_path, before=before, after=after)
+
+
+def port_fabric_mod_source(
+    mod_jar_path: Path,
+    target_version_id: str,
+    cache_dir: Path = mappings.DEFAULT_CACHE_DIR,
+    tools_dir: Path = tools.DEFAULT_TOOLS_DIR,
+    output_path: Path | None = None,
+) -> RemapReport:
+    """The recommended entrypoint for porting (as opposed to just wanting to
+    read a mod's own source): remaps mod_jar_path straight to
+    target_version_id's Yarn names, skipping the mod's original version
+    entirely.
+
+    Why this beats "decompile with the mod's own version's names, then
+    string-rewrite renamed symbols": Fabric's Intermediary IDs are
+    *designed* to stay identical across versions for members that persist
+    unchanged (validated during development — e.g. `method_7589` stayed
+    `method_7589` from 1.15.2 through 1.16.5). A mod's compiled bytecode
+    already carries those stable IDs. So remapping directly against the
+    target version's Yarn mapping resolves any plain rename (Yarn changing
+    what it calls something, e.g. a package move) for free — no rule needed,
+    because it was never really a "breaking change" in the mod's own logic,
+    just a naming update the mapping data already knows about.
+
+    What it does *not* do for free: anything that's an actual API/behavior
+    change (a method's signature changing, a type being swapped out, a
+    member being removed) still shows up as a real compile error — which is
+    correct, that's real work someone (or the rule-set, eventually) has to
+    do. Validated end to end on AppleSkin 1.15.2->1.16.5: dropped a whole
+    class of "cannot find symbol" errors (e.g. PacketByteBuf's package
+    move) versus remapping to the source version's names first, while
+    leaving the genuine breaking changes (blit/fill needing a MatrixStack
+    argument now) as real, correctly-surfaced errors.
+    """
+    return remap_fabric_mod_to_named(
+        mod_jar_path, target_version_id, cache_dir, tools_dir, output_path
+    )

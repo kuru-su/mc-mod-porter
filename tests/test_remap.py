@@ -5,7 +5,7 @@ from unittest.mock import patch
 import pytest
 
 from modporter.classfile import JarSymbolSummary
-from modporter.remap import RemapError, RemapReport, _run
+from modporter.remap import RemapError, RemapReport, _run, port_fabric_mod_source
 
 
 def test_summary_line_counts_resolved_symbols():
@@ -73,3 +73,19 @@ def test_run_error_message_includes_step_description():
     with patch("modporter.tools.run_tool", return_value=fake_result):
         with pytest.raises(RemapError, match="doing a thing"):
             _run("fake-tool", [], Path("tools"), "doing a thing")
+
+
+def test_port_fabric_mod_source_delegates_with_target_version_as_the_mapping_version():
+    # The whole point of this wrapper is that it passes the *target*
+    # version straight through as the mapping version, not the mod's own
+    # original version — that's what lets a plain Yarn rename (e.g. a
+    # package move) resolve for free instead of needing a rule.
+    with patch("modporter.remap.remap_fabric_mod_to_named") as mock_remap:
+        mock_remap.return_value = "sentinel-report"
+        result = port_fabric_mod_source(Path("MyMod.jar"), "1.16.5")
+
+    mock_remap.assert_called_once()
+    args = mock_remap.call_args.args
+    assert args[0] == Path("MyMod.jar")
+    assert args[1] == "1.16.5"
+    assert result == "sentinel-report"
