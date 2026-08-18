@@ -63,13 +63,20 @@ That's the core, hardest-to-validate claim of this whole project — "can this
 actually bridge a real mod across a real version gap without human
 babysitting for the mechanical parts" — proven true for Fabric.
 
+The whole pipeline is wired up as a single CLI command, `modporter port` —
+see Usage below — and includes a small, real breaking-change rule-set
+(`modporter/rules/`): one seeded rule (the `Pair` type change found above)
+measurably took the AppleSkin port from 60 to 58 real compile errors. The
+*other* finding (`blit`/`fill` needing a new `MatrixStack` argument)
+deliberately isn't automated — fixing it means threading a new parameter
+through whichever method calls it, which isn't safe for a blind regex rule
+and is left as a reported error instead. That distinction — mechanical
+rename vs. structural change — is the dividing line the whole rule-set
+should keep respecting as it grows.
+
 Forge's equivalent pipeline (SRG↔official bridging) was validated manually in
 an earlier session against the same mod but isn't formalized into module code
-yet. Not yet built: the breaking-change rule-set that would auto-fix errors
-like the two found above.
-
-The whole Fabric pipeline is now wired up as a single CLI command,
-`modporter port`, not just a Python API — see Usage below.
+yet.
 
 ## Requirements
 
@@ -93,11 +100,11 @@ python -m modporter inspect path/to/mod.jar
 python -m modporter port path/to/mod.jar --to 1.16.5
 ```
 
-`port` runs the whole pipeline (remap → decompile → scaffold → compile
-attempt) and prints a structured report; on failure the scaffolded project
-is left in place (`<modid>-<version>-port/` by default, or `--output-dir`)
-for manual fixes. Fabric only for now — a Forge jar is rejected with a clear
-message rather than silently mishandled.
+`port` runs the whole pipeline (remap → decompile → apply known-fix rules →
+scaffold → compile attempt) and prints a structured report; on failure the
+scaffolded project is left in place (`<modid>-<version>-port/` by default,
+or `--output-dir`) for manual fixes. Fabric only for now — a Forge jar is
+rejected with a clear message rather than silently mishandled.
 
 For finer control, or to script something the CLI doesn't expose yet, the
 same pipeline is available as a Python API:
@@ -143,9 +150,9 @@ modporter/          the tool itself (Python package)
   decompile.py       Vineflower wrapper (needs a local JDK 17+)
   scaffold.py        generates a buildable target Fabric Loom project
   build.py           drives Gradle, parses javac errors into a structured report
-  rewrite.py         applies rules/ to decompiled source (not started)
-  report.py          human-readable output formatting (not started)
-  rules/             curated per-version-bracket breaking-change rules (not started)
+  rewrite.py         applies rules/ to decompiled source (conservative, file-scoped)
+  report.py          human-readable output formatting (not started; CLI prints inline for now)
+  rules/             curated breaking-change rules (one real seeded rule so far)
 tools/               downloaded external jars (gitignored)
 cache/               downloaded mapping/vanilla-jar data (gitignored)
 jdk/                 portable JDK 17+/21+ extractions (gitignored)

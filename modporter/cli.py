@@ -15,6 +15,7 @@ from modporter.build import BuildToolingUnavailable, compile_project
 from modporter.decompile import DecompileError, DecompilerUnavailable, decompile_jar
 from modporter.jarinfo import NotAModJar, guess_source_mc_versions, inspect_jar
 from modporter.remap import RemapError, port_fabric_mod_source
+from modporter.rewrite import apply_rules
 from modporter.scaffold import FabricApiVersionUnavailable, latest_fabric_api_version_for, scaffold_fabric_project
 
 
@@ -84,7 +85,7 @@ def _cmd_port(args: argparse.Namespace) -> int:
     print(f"output: {output_dir}")
     print()
 
-    print("[1/4] remapping to target Yarn names...")
+    print("[1/5] remapping to target Yarn names...")
     try:
         remap_report = port_fabric_mod_source(
             jar_path, args.to, output_path=output_dir / "_work" / "remapped.jar"
@@ -99,7 +100,7 @@ def _cmd_port(args: argparse.Namespace) -> int:
             "unresolved — often expected for Mixin @Shadow members (see README)"
         )
 
-    print("[2/4] decompiling...")
+    print("[2/5] decompiling...")
     try:
         src_dir = decompile_jar(remap_report.output_jar, output_dir / "_work" / "src")
     except (DecompilerUnavailable, DecompileError) as e:
@@ -108,7 +109,11 @@ def _cmd_port(args: argparse.Namespace) -> int:
     java_file_count = sum(1 for _ in src_dir.rglob("*.java"))
     print(f"      {java_file_count} .java files")
 
-    print("[3/4] scaffolding target project...")
+    print("[3/5] applying known breaking-change fixes...")
+    rewrite_report = apply_rules(src_dir)
+    print(f"      {rewrite_report.summary_line()}")
+
+    print("[4/5] scaffolding target project...")
     try:
         fabric_api_version = latest_fabric_api_version_for(args.to)
     except FabricApiVersionUnavailable as e:
@@ -124,7 +129,7 @@ def _cmd_port(args: argparse.Namespace) -> int:
     )
     print(f"      scaffolded at {output_dir}")
 
-    print("[4/4] attempting compile...")
+    print("[5/5] attempting compile...")
     try:
         build_report = compile_project(output_dir)
     except BuildToolingUnavailable as e:
