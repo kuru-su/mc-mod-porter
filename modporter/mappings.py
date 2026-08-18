@@ -7,10 +7,10 @@ when one exists for that version (roughly 1.14.4 onward).
 
 This is *half* of what's needed to deobfuscate a Forge mod jar's bytecode:
 these mappings go obfuscated <-> official-readable. Pre-2021 Forge mod jars
-are reobfuscated to SRG names for methods/fields (see modporter/README notes
-and work/scan_constpool.py's findings on AppleSkin), which is a *separate*
-mapping (obfuscated <-> SRG, published by Forge as MCPConfig data) not yet
-wired up here — see mappings.get_srg_mapping (TODO).
+are reobfuscated to SRG names for methods/fields, which is a *separate*
+mapping (obfuscated <-> SRG, published by Forge as MCPConfig data). See
+modporter/remap.py for how the two get bridged (validated end-to-end
+against a real mod jar — see project history).
 
 Everything downloaded here is cached under cache/ so repeated runs (and
 repeated version lookups across a porting job) don't re-hit the network.
@@ -20,12 +20,12 @@ from __future__ import annotations
 
 import json
 import re
-import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from modporter.net import USER_AGENT, fetch_bytes, fetch_text  # noqa: F401 (USER_AGENT re-exported)
+
 MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
-USER_AGENT = "mc-mod-porter/0.1 (personal migration-assistant tool)"
 
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parent.parent / "cache"
 
@@ -35,23 +35,8 @@ class MappingUnavailable(Exception):
     or the requested side (client/server) isn't published for it."""
 
 
-def _fetch(url: str, cache_path: Path, *, force: bool = False) -> str:
-    """GET url as text, cached at cache_path. Raises urllib.error.URLError /
-    HTTPError on network failure — callers decide how to handle that."""
-    if cache_path.exists() and not force:
-        return cache_path.read_text(encoding="utf-8")
-
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        text = resp.read().decode("utf-8")
-
-    cache_path.parent.mkdir(parents=True, exist_ok=True)
-    cache_path.write_text(text, encoding="utf-8")
-    return text
-
-
 def get_version_manifest(cache_dir: Path = DEFAULT_CACHE_DIR, *, force: bool = False) -> dict:
-    text = _fetch(MANIFEST_URL, cache_dir / "version_manifest_v2.json", force=force)
+    text = fetch_text(MANIFEST_URL, cache_dir / "version_manifest_v2.json", force=force)
     return json.loads(text)
 
 
@@ -72,7 +57,7 @@ def get_version_meta(
             f"'{version_id}' is not a known Minecraft version (checked Mojang's "
             "version manifest). Check spelling — e.g. '1.16.5', not 'v1.16.5'."
         )
-    text = _fetch(entry["url"], cache_dir / "versions" / f"{version_id}.json", force=force)
+    text = fetch_text(entry["url"], cache_dir / "versions" / f"{version_id}.json", force=force)
     return json.loads(text)
 
 
@@ -95,7 +80,25 @@ def fetch_official_mappings_text(
 ) -> str:
     url = get_mapping_url(version_id, side, cache_dir)
     dest = cache_dir / "mappings" / f"{version_id}-{side}.txt"
-    return _fetch(url, dest)
+    return fetch_text(url, dest)
+
+
+def fetch_vanilla_jar(
+    version_id: str, side: str, cache_dir: Path = DEFAULT_CACHE_DIR
+) -> Path:
+    """Downloads (if needed) the real vanilla client.jar or server.jar for a
+    version, straight from Mojang's CDN. Used as a classpath/library
+    reference when remapping mod jars (both loaders' pipelines need this —
+    see modporter/remap.py) and, merged together, as the basis for building
+    a version's "joined" jar."""
+    assert side in ("client", "server")
+    meta = get_version_meta(version_id, cache_dir)
+    download = meta.get("downloads", {}).get(side)
+    if download is None:
+        raise MappingUnavailable(f"Minecraft {version_id} has no published {side} jar.")
+    dest = cache_dir / "vanilla" / f"{version_id}-{side}.jar"
+    fetch_bytes(download["url"], dest)
+    return dest
 
 
 # --- Proguard-format mapping parser -----------------------------------------
