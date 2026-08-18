@@ -15,20 +15,21 @@ This tool automates what's genuinely mechanical and is explicit about the
 rest:
 
 - **Always automatic:** deobfuscating/decompiling the input jar, remapping
-  symbols using published mapping diffs (Mojang official + SRG for Forge,
-  Yarn/Intermediary for Fabric), scaffolding a buildable Gradle project for
-  the target version, attempting a real compile.
+  symbols using published mapping data (Yarn/Intermediary for Fabric, Mojang
+  official + SRG for Forge), scaffolding a buildable Gradle project for the
+  target version, attempting a real compile.
 - **Automatic when a known rule exists:** a curated, growing rule-set of
-  documented breaking API changes per version bracket (see `modporter/rules/`,
-  not yet started).
+  documented breaking API changes per version bracket (`modporter/rules/`,
+  not started yet).
 - **Reported, not silently patched:** anything the rules don't cover shows up
-  as a compile error in a generated report, pointing at the exact file/line,
-  instead of being papered over.
+  as a structured compile-error report (file, line, message), instead of
+  being papered over.
 
-For small hops within one API era (e.g. 1.20.1 → 1.20.4) you can expect a
-high automatic success rate. For big hops across era boundaries (e.g.
-1.15 → 1.20) expect a partially-ported project plus a report — not a
-finished jar — especially for mods this tool hasn't seen before.
+For small hops within one API era you can expect a high automatic success
+rate. For big hops across era boundaries (e.g. 1.15 → 1.16, which crosses
+Minecraft's major rendering-pipeline rewrite) expect a partially-ported
+project plus a real error report — not a finished jar — until the rule-set
+grows to cover what that era changed.
 
 **This is a personal-use tool.** Decompiling/modifying a third-party mod you
 don't hold the source for is fine for your own private use, but redistributing
@@ -41,32 +42,47 @@ target-resolution mechanism, backed by a separate "refmap" JSON. A correct
 generic bytecode remapper leaves these names alone by design — so a Mixin
 mod's remap output will have a handful of intermediary/SRG-looking names
 left over on purpose, not by bug. `remap.py`'s `RemapReport` surfaces these
-via `unresolved_symbols` rather than hiding them.
+via `unresolved_symbols` rather than hiding them. Similarly, the refmap JSON
+itself isn't updated for the target version yet — a real Mixin-heavy port
+still needs that step before it'll actually *run*, even once it compiles.
 
 ## Status
 
-**Fabric pipeline (prioritized): jar → readable Java source, working and
-validated end-to-end** against a real mod (AppleSkin 1.15.2 → its actual
-Intermediary/Yarn names, then decompiled to real, readable `.java` — 32/33
-symbols resolved automatically, the one holdout being an expected Mixin
-`@Shadow` field). Forge's equivalent SRG↔official pipeline was validated
-manually against the same mod but isn't formalized into code yet.
+**Fabric pipeline: complete, validated end-to-end on a real mod.** Ran
+AppleSkin (a real, MIT-licensed food/saturation mod) all the way through:
+jar → remapped to Yarn names (32/33 symbols resolved automatically; the
+holdout is the expected Mixin refmap case above) → decompiled to real,
+readable `.java` → scaffolded into a fresh Fabric Loom 1.17.19 / Gradle 9.7.0
+project targeting 1.16.5 → attempted a real compile → got back 72 genuine,
+structured compile errors (`PacketByteBuf` moved packages,
+`blit`/`fill` gained a `MatrixStack` parameter — the actual 1.16 rendering
+overhaul, cross-checked against the mod author's real 1.16.5 source, which
+made the identical changes).
 
-Not yet built: target-version project scaffolding, the compile-attempt/report
-loop, and the breaking-change rule-set. See the task list in-session for
-current detail.
+That's the core, hardest-to-validate claim of this whole project — "can this
+actually bridge a real mod across a real version gap without human
+babysitting for the mechanical parts" — proven true for Fabric.
+
+Forge's equivalent pipeline (SRG↔official bridging) was validated manually in
+an earlier session against the same mod but isn't formalized into module code
+yet. Not yet built: the breaking-change rule-set that would auto-fix errors
+like the two found above, and a CLI wiring the modules together into
+`modporter port`.
 
 ## Requirements
 
 - Python 3.11+ (for stdlib `tomllib`)
-- A JDK 17+ runtime for the decompiler specifically (Vineflower needs it; the
-  other tools run fine on an old JRE 8). This project doesn't require a
-  system-wide JDK install — `decompile.py` looks for a portable Temurin
-  extraction under `jdk/jdk-17.*/` (see `tools.find_local_jdk_java`). Grab a
-  "JDK ... .zip" (not the installer) for your OS/arch from
-  https://adoptium.net and extract it into `jdk/`.
-- Internet access (for mapping/tool downloads and, eventually, the target
-  project's Gradle wrapper)
+- Two local JDKs, as portable Temurin zip extractions under `jdk/` — no
+  system-wide install, no admin rights:
+  - **JDK 17+** for the decompiler (Vineflower's own bytecode needs it)
+  - **JDK 21+** for driving Gradle/Fabric Loom itself (found by hitting the
+    real version-mismatch error during development — Loom 1.17.x needs a
+    newer JVM to run than the Minecraft versions it can build *for*)
+
+  Grab a "JDK ... .zip" (not the installer) for your OS/arch from
+  https://adoptium.net and extract each into `jdk/` (e.g. `jdk/jdk-21.0.12+8/`).
+- Internet access — mapping/tool downloads, and Gradle/Loom's own downloads
+  on first build of a scaffolded project (~100-200MB, one-time per MC version)
 
 ## Usage
 
@@ -74,18 +90,32 @@ current detail.
 python -m modporter inspect path/to/mod.jar
 ```
 
-The rest of the pipeline (`remap.py`, `decompile.py`) is real, tested code
-but doesn't have CLI subcommands wired up yet — see their docstrings/tests
-for the current Python API, e.g.:
+The rest of the pipeline is real, tested code but doesn't have CLI
+subcommands wired up yet — see module docstrings/tests for the current
+Python API:
 
 ```python
 from pathlib import Path
 from modporter.remap import remap_fabric_mod_to_named
 from modporter.decompile import decompile_jar
+from modporter.scaffold import scaffold_fabric_project
+from modporter.build import compile_project
 
 report = remap_fabric_mod_to_named(Path("MyMod.jar"), "1.15.2")
 print(report.summary_line())
+
 decompile_jar(report.output_jar, Path("out/MyMod-src"))
+
+scaffold_fabric_project(
+    Path("out/MyMod-1.16.5"), mod_id="mymod", minecraft_version="1.16.5",
+    fabric_api_version="0.34.2+1.16",  # find the right one for your target version
+    decompiled_source_dir=Path("out/MyMod-src"),
+)
+
+build_report = compile_project(Path("out/MyMod-1.16.5"))
+print(build_report.summary_line())
+for e in build_report.errors:
+    print(f"  {e.file}:{e.line}: {e.message}")
 ```
 
 ## Layout
@@ -97,18 +127,19 @@ modporter/          the tool itself (Python package)
   net.py             shared fetch-with-disk-cache helpers
   mappings.py        Mojang official mappings (obf<->human) + vanilla jar fetch
   fabric_mappings.py Fabric Intermediary/Yarn mappings (Tiny v2)
-  classfile.py        constant-pool symbol scanner (what naming scheme is this jar?)
+  classfile.py       constant-pool symbol scanner (what naming scheme is this jar?)
   tools.py           downloads/verifies/runs external Java tools (mergetool,
-                       installertools, FART, tiny-remapper, Vineflower)
+                       installertools, FART, tiny-remapper, Vineflower) +
+                       finds local portable JDKs
   remap.py           orchestrates the above into a jar with real symbol names
-  decompile.py       Vineflower wrapper (needs a local JDK 17+, see above)
-  scaffold.py        generates target Gradle project (not started)
+  decompile.py       Vineflower wrapper (needs a local JDK 17+)
+  scaffold.py        generates a buildable target Fabric Loom project
+  build.py           drives Gradle, parses javac errors into a structured report
   rewrite.py         applies rules/ to decompiled source (not started)
-  build.py           drives gradle, parses errors (not started)
-  report.py          human-readable output (not started)
+  report.py          human-readable output formatting (not started)
   rules/             curated per-version-bracket breaking-change rules (not started)
 tools/               downloaded external jars (gitignored)
 cache/               downloaded mapping/vanilla-jar data (gitignored)
-jdk/                 portable JDK 17+ extraction for the decompiler (gitignored)
+jdk/                 portable JDK 17+/21+ extractions (gitignored)
 work/                scratch space per port job (gitignored)
 ```
