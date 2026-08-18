@@ -4,7 +4,12 @@ from pathlib import Path
 
 import pytest
 
-from modporter.jarinfo import NotAModJar, guess_source_mc_versions, inspect_jar
+from modporter.jarinfo import (
+    NotAModJar,
+    guess_source_mc_versions,
+    guess_version_from_filename,
+    inspect_jar,
+)
 
 FORGE_MODS_TOML = """
 modLoader="javafml"
@@ -74,3 +79,45 @@ def test_non_mod_jar(tmp_path):
 def test_missing_file(tmp_path):
     with pytest.raises(FileNotFoundError):
         inspect_jar(tmp_path / "does-not-exist.jar")
+
+
+# Real-world case: AppleSkin's mods.toml (as of 1.0.14) declares no
+# [[dependencies.appleskin]] block at all, so there's no MC version range to
+# parse — the tool must fall back to the filename convention instead of
+# reporting nothing.
+NO_MC_DEP_FORGE_TOML = """
+modLoader="javafml"
+loaderVersion="[29,)"
+
+[[mods]]
+modId="appleskin"
+version="1.0.14"
+displayName="AppleSkin"
+authors="squeek"
+description="Adds various food-related HUD improvements"
+"""
+
+
+def test_forge_jar_without_declared_mc_version_falls_back_to_filename(tmp_path):
+    jar = _make_jar(
+        tmp_path,
+        "AppleSkin-mc1.15.2-forge-1.0.14.jar",
+        {"META-INF/mods.toml": NO_MC_DEP_FORGE_TOML},
+    )
+    info = inspect_jar(jar)
+    assert info.declared_mc_version is None
+    assert guess_source_mc_versions(info) == []
+    assert info.filename_version_hint == "1.15.2"
+
+
+@pytest.mark.parametrize(
+    "filename,expected",
+    [
+        ("AppleSkin-mc1.15.2-forge-1.0.14.jar", "1.15.2"),
+        ("examplemod-1.20.1-fabric-2.3.jar", "1.20.1"),
+        ("mouse-tweaks-2.21-mc1.19.jar", "1.19"),
+        ("some-library-3.4.5.jar", None),  # mod's own version, not an MC version
+    ],
+)
+def test_guess_version_from_filename(filename, expected):
+    assert guess_version_from_filename(filename) == expected

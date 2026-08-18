@@ -1,0 +1,191 @@
+"""Fetch and parse Mojang's official (obfuscated <-> human-readable) mappings.
+
+Source: Mojang's public piston-meta endpoints (the same ones the vanilla
+launcher uses) — no auth, no scraping, just the documented version manifest
+and per-version JSON that list a `client_mappings`/`server_mappings` URL
+when one exists for that version (roughly 1.14.4 onward).
+
+This is *half* of what's needed to deobfuscate a Forge mod jar's bytecode:
+these mappings go obfuscated <-> official-readable. Pre-2021 Forge mod jars
+are reobfuscated to SRG names for methods/fields (see modporter/README notes
+and work/scan_constpool.py's findings on AppleSkin), which is a *separate*
+mapping (obfuscated <-> SRG, published by Forge as MCPConfig data) not yet
+wired up here — see mappings.get_srg_mapping (TODO).
+
+Everything downloaded here is cached under cache/ so repeated runs (and
+repeated version lookups across a porting job) don't re-hit the network.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+
+MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
+USER_AGENT = "mc-mod-porter/0.1 (personal migration-assistant tool)"
+
+DEFAULT_CACHE_DIR = Path(__file__).resolve().parent.parent / "cache"
+
+
+class MappingUnavailable(Exception):
+    """Raised when a version has no published Mojang mappings (pre-1.14.4),
+    or the requested side (client/server) isn't published for it."""
+
+
+def _fetch(url: str, cache_path: Path, *, force: bool = False) -> str:
+    """GET url as text, cached at cache_path. Raises urllib.error.URLError /
+    HTTPError on network failure — callers decide how to handle that."""
+    if cache_path.exists() and not force:
+        return cache_path.read_text(encoding="utf-8")
+
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        text = resp.read().decode("utf-8")
+
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(text, encoding="utf-8")
+    return text
+
+
+def get_version_manifest(cache_dir: Path = DEFAULT_CACHE_DIR, *, force: bool = False) -> dict:
+    text = _fetch(MANIFEST_URL, cache_dir / "version_manifest_v2.json", force=force)
+    return json.loads(text)
+
+
+def find_version_entry(manifest: dict, version_id: str) -> dict | None:
+    for entry in manifest.get("versions", []):
+        if entry["id"] == version_id:
+            return entry
+    return None
+
+
+def get_version_meta(
+    version_id: str, cache_dir: Path = DEFAULT_CACHE_DIR, *, force: bool = False
+) -> dict:
+    manifest = get_version_manifest(cache_dir, force=force)
+    entry = find_version_entry(manifest, version_id)
+    if entry is None:
+        raise MappingUnavailable(
+            f"'{version_id}' is not a known Minecraft version (checked Mojang's "
+            "version manifest). Check spelling — e.g. '1.16.5', not 'v1.16.5'."
+        )
+    text = _fetch(entry["url"], cache_dir / "versions" / f"{version_id}.json", force=force)
+    return json.loads(text)
+
+
+def get_mapping_url(version_id: str, side: str, cache_dir: Path = DEFAULT_CACHE_DIR) -> str:
+    assert side in ("client", "server")
+    meta = get_version_meta(version_id, cache_dir)
+    key = f"{side}_mappings"
+    downloads = meta.get("downloads", {})
+    if key not in downloads:
+        raise MappingUnavailable(
+            f"Minecraft {version_id} has no published {side} mappings from Mojang "
+            "(official mappings only go back to ~1.14.4). Older versions need the "
+            "MCP mapping archive instead — not yet supported by this tool."
+        )
+    return downloads[key]["url"]
+
+
+def fetch_official_mappings_text(
+    version_id: str, side: str = "client", cache_dir: Path = DEFAULT_CACHE_DIR
+) -> str:
+    url = get_mapping_url(version_id, side, cache_dir)
+    dest = cache_dir / "mappings" / f"{version_id}-{side}.txt"
+    return _fetch(url, dest)
+
+
+# --- Proguard-format mapping parser -----------------------------------------
+#
+# Mojang publishes these as standard Proguard mapping files:
+#
+#   net.minecraft.client.Minecraft -> aey:
+#       4:4:void <init>(net.minecraft.client.main.GameConfig) -> <init>
+#       23:23:int getFrameCount() -> b
+#       int field -> a
+#
+# i.e. `official -> obfuscated` at both the class and member level, with
+# methods optionally prefixed by a source line range.
+
+_CLASS_LINE_RE = re.compile(r"^(?P<official>\S+) -> (?P<obf>\S+):$")
+_MEMBER_LINE_RE = re.compile(
+    r"^(?:\d+:\d+:)?(?P<type>[\w.\[\]$]+(?:<.*?>)?)\s+"
+    r"(?P<name>[\w<>$]+)(?:\((?P<params>[^)]*)\))? -> (?P<obf>\S+)$"
+)
+
+
+@dataclass
+class MemberMapping:
+    is_method: bool
+    official_class: str
+    obf_class: str
+    return_or_field_type: str
+    official_name: str
+    params: str | None  # comma-separated official-name param types; None for fields
+    obf_name: str
+
+
+@dataclass
+class MappingSet:
+    version_id: str
+    side: str
+    class_official_to_obf: dict[str, str] = field(default_factory=dict)
+    class_obf_to_official: dict[str, str] = field(default_factory=dict)
+    members: list[MemberMapping] = field(default_factory=list)
+
+    def obf_class_for(self, official_class: str) -> str | None:
+        return self.class_official_to_obf.get(official_class)
+
+    def official_class_for(self, obf_class: str) -> str | None:
+        return self.class_obf_to_official.get(obf_class)
+
+
+def parse_official_mappings(text: str, version_id: str, side: str) -> MappingSet:
+    mapping = MappingSet(version_id=version_id, side=side)
+    current_official_class: str | None = None
+    current_obf_class: str | None = None
+
+    for raw_line in text.splitlines():
+        if not raw_line.strip() or raw_line.startswith("#"):
+            continue
+
+        if not raw_line.startswith(" "):
+            m = _CLASS_LINE_RE.match(raw_line)
+            if not m:
+                continue  # tolerate unexpected header lines rather than hard-fail
+            current_official_class = m.group("official")
+            current_obf_class = m.group("obf")
+            mapping.class_official_to_obf[current_official_class] = current_obf_class
+            mapping.class_obf_to_official[current_obf_class] = current_official_class
+            continue
+
+        if current_official_class is None:
+            continue  # member line before any class header — malformed input
+
+        m = _MEMBER_LINE_RE.match(raw_line.strip())
+        if not m:
+            continue
+        is_method = m.group("params") is not None
+        mapping.members.append(
+            MemberMapping(
+                is_method=is_method,
+                official_class=current_official_class,
+                obf_class=current_obf_class,
+                return_or_field_type=m.group("type"),
+                official_name=m.group("name"),
+                params=m.group("params") if is_method else None,
+                obf_name=m.group("obf"),
+            )
+        )
+
+    return mapping
+
+
+def get_mapping_set(
+    version_id: str, side: str = "client", cache_dir: Path = DEFAULT_CACHE_DIR
+) -> MappingSet:
+    text = fetch_official_mappings_text(version_id, side, cache_dir)
+    return parse_official_mappings(text, version_id, side)

@@ -36,6 +36,20 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     if versions:
         print()
         print(f"parsed MC version numbers in range: {', '.join(versions)}")
+    elif info.filename_version_hint:
+        print()
+        print(
+            f"note: mod metadata does not declare a minecraft version "
+            f"(common for older/simple mods) — filename suggests "
+            f"{info.filename_version_hint}, but confirm with --from-version "
+            f"when porting."
+        )
+    else:
+        print()
+        print(
+            "warning: could not determine the source MC version from metadata "
+            "or filename — you'll need to pass --from-version explicitly when porting."
+        )
     return 0
 
 

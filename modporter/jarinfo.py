@@ -39,10 +39,17 @@ class JarInfo:
     mods: list[ModEntry] = field(default_factory=list)
     class_file_count: int = 0
     metadata_source: str = ""
+    filename_version_hint: str | None = None
 
     @property
     def primary(self) -> ModEntry | None:
         return self.mods[0] if self.mods else None
+
+    @property
+    def declared_mc_version(self) -> str | None:
+        """The MC version range declared in the mod's own metadata, if any."""
+        entry = self.primary
+        return entry.minecraft_version_range if entry else None
 
 
 def _read_zip_text(zf: zipfile.ZipFile, name: str) -> str | None:
@@ -120,53 +127,34 @@ def inspect_jar(jar_path: str | Path) -> JarInfo:
     with zipfile.ZipFile(jar_path) as zf:
         names = set(zf.namelist())
         class_count = sum(1 for n in names if n.endswith(".class"))
+        filename_hint = guess_version_from_filename(jar_path.name)
 
         # Quilt jars often ship a fabric.mod.json shim for compatibility, so
         # check quilt.mod.json first to get the real metadata.
         if "quilt.mod.json" in names:
             text = _read_zip_text(zf, "quilt.mod.json")
-            return JarInfo(
-                path=jar_path,
-                loader="quilt",
-                mods=_parse_quilt_json(text),
-                class_file_count=class_count,
-                metadata_source="quilt.mod.json",
-            )
+            loader, mods, source = "quilt", _parse_quilt_json(text), "quilt.mod.json"
 
-        if "META-INF/neoforge.mods.toml" in names:
+        elif "META-INF/neoforge.mods.toml" in names:
             text = _read_zip_text(zf, "META-INF/neoforge.mods.toml")
-            return JarInfo(
-                path=jar_path,
-                loader="neoforge",
-                mods=_parse_forge_toml(text),
-                class_file_count=class_count,
-                metadata_source="META-INF/neoforge.mods.toml",
+            loader, mods, source = (
+                "neoforge",
+                _parse_forge_toml(text),
+                "META-INF/neoforge.mods.toml",
             )
 
-        if "META-INF/mods.toml" in names:
+        elif "META-INF/mods.toml" in names:
             text = _read_zip_text(zf, "META-INF/mods.toml")
-            return JarInfo(
-                path=jar_path,
-                loader="forge",
-                mods=_parse_forge_toml(text),
-                class_file_count=class_count,
-                metadata_source="META-INF/mods.toml",
-            )
+            loader, mods, source = "forge", _parse_forge_toml(text), "META-INF/mods.toml"
 
-        if "fabric.mod.json" in names:
+        elif "fabric.mod.json" in names:
             text = _read_zip_text(zf, "fabric.mod.json")
-            return JarInfo(
-                path=jar_path,
-                loader="fabric",
-                mods=_parse_fabric_json(text),
-                class_file_count=class_count,
-                metadata_source="fabric.mod.json",
-            )
+            loader, mods, source = "fabric", _parse_fabric_json(text), "fabric.mod.json"
 
         # Legacy pre-1.13 Forge mods used mcmod.info (JSON array) with no
         # mods.toml. We can still identify them, just without a clean MC
         # version range (that lived in the jar manifest, not mcmod.info).
-        if "mcmod.info" in names:
+        elif "mcmod.info" in names:
             text = _read_zip_text(zf, "mcmod.info")
             try:
                 raw = json.loads(text)
@@ -181,23 +169,52 @@ def inspect_jar(jar_path: str | Path) -> JarInfo:
                     minecraft_version_range=e.get("mcversion"),
                 )
                 for e in entries_raw
-            ]
-            return JarInfo(
-                path=jar_path,
-                loader="forge-legacy",
-                mods=mods or [ModEntry("unknown", None, None, None)],
-                class_file_count=class_count,
-                metadata_source="mcmod.info",
+            ] or [ModEntry("unknown", None, None, None)]
+            loader, source = "forge-legacy", "mcmod.info"
+
+        else:
+            raise NotAModJar(
+                f"{jar_path.name}: no mods.toml, neoforge.mods.toml, fabric.mod.json, "
+                "quilt.mod.json, or mcmod.info found — not a recognized mod jar "
+                "(or it's obfuscated/repackaged in a way this tool doesn't handle yet)."
             )
 
-    raise NotAModJar(
-        f"{jar_path.name}: no mods.toml, neoforge.mods.toml, fabric.mod.json, "
-        "quilt.mod.json, or mcmod.info found — not a recognized mod jar "
-        "(or it's obfuscated/repackaged in a way this tool doesn't handle yet)."
-    )
+        return JarInfo(
+            path=jar_path,
+            loader=loader,
+            mods=mods,
+            class_file_count=class_count,
+            metadata_source=source,
+            filename_version_hint=filename_hint,
+        )
 
+
+# Matches plausible Minecraft version numbers (1.7 through 1.21.x), guarding
+# against matching a fragment of the *mod's own* semver (e.g. the "1.0" in
+# "appleskin-1.0.14") by requiring the minor component to be a real MC
+# release line and not be glued to other digits.
+_MC_VERSION_RE = re.compile(
+    r"(?<![0-9.])1\.(?:7|8|9|1[0-9]|2[0-1])(?:\.\d{1,2})?(?![0-9])"
+)
+_MC_VERSION_WITH_MC_PREFIX_RE = re.compile(
+    r"mc[-_]?(1\.(?:7|8|9|1[0-9]|2[0-1])(?:\.\d{1,2})?)", re.IGNORECASE
+)
 
 _SEMVER_RANGE_RE = re.compile(r"[\d]+\.[\d]+(?:\.[\d]+)?")
+
+
+def guess_version_from_filename(filename: str) -> str | None:
+    """Best-effort guess at the target MC version from a filename, using the
+    "mc1.15.2"-style convention common on Modrinth/CurseForge. This is a
+    fallback for the (common) case where the mod's own metadata doesn't
+    declare a minecraft dependency at all — see AppleSkin for an example.
+    Never trust this over an explicit --from-version the user supplies.
+    """
+    m = _MC_VERSION_WITH_MC_PREFIX_RE.search(filename)
+    if m:
+        return m.group(1)
+    m = _MC_VERSION_RE.search(filename)
+    return m.group(0) if m else None
 
 
 def guess_source_mc_versions(info: JarInfo) -> list[str]:
