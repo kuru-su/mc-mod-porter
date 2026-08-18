@@ -70,6 +70,35 @@ def test_fabric_jar(tmp_path):
     assert guess_source_mc_versions(info) == ["1.19.2", "1.20.0"]
 
 
+# Real-world case: Lithium's fabric.mod.json declares "minecraft" as a list
+# of exact acceptable versions rather than a single semver-range string —
+# both are valid per the fabric.mod.json schema, but only the string form
+# was originally handled here (found while testing a harder mod).
+LITHIUM_STYLE_FABRIC_MOD_JSON = {
+    "schemaVersion": 1,
+    "id": "lithium",
+    "version": "0.6.6",
+    "name": "Lithium",
+    "depends": {
+        "fabricloader": ">=0.10.5",
+        "minecraft": ["1.16.2", "1.16.3", "1.16.4", "1.16.5"],
+    },
+}
+
+
+def test_fabric_jar_with_list_style_minecraft_dependency(tmp_path):
+    jar = _make_jar(
+        tmp_path,
+        "lithium-example.jar",
+        {"fabric.mod.json": json.dumps(LITHIUM_STYLE_FABRIC_MOD_JSON)},
+    )
+    info = inspect_jar(jar)
+    mod = info.primary
+    assert mod.minecraft_version_range == "1.16.2 OR 1.16.3 OR 1.16.4 OR 1.16.5"
+    # must not raise TypeError (the original bug: findall() against a list)
+    assert guess_source_mc_versions(info) == ["1.16.2", "1.16.3", "1.16.4", "1.16.5"]
+
+
 def test_non_mod_jar(tmp_path):
     jar = _make_jar(tmp_path, "not-a-mod.jar", {"readme.txt": "hi"})
     with pytest.raises(NotAModJar):

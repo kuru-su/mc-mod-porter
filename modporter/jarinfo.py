@@ -88,6 +88,13 @@ def _parse_fabric_json(text: str) -> list[ModEntry]:
     data = json.loads(text)
     depends = data.get("depends", {})
     mc_range = depends.get("minecraft")
+    # The fabric.mod.json schema allows a dependency value to be either a
+    # single semver-range string (e.g. ">=1.16.2") or a list of acceptable
+    # versions/ranges (e.g. Lithium's ["1.16.2", "1.16.3", ...] — an
+    # explicit "any of these exact versions" list rather than a range).
+    # Normalize to a string either way so callers don't have to care.
+    if isinstance(mc_range, list):
+        mc_range = " OR ".join(mc_range)
     return [
         ModEntry(
             mod_id=data.get("id", "unknown"),
