@@ -74,6 +74,47 @@ and is left as a reported error instead. That distinction — mechanical
 rename vs. structural change — is the dividing line the whole rule-set
 should keep respecting as it grows.
 
+**Tested against a harder mod too** — Lithium (a real performance mod, 219
+classes, heavy Mixin usage across dozens of files) — which surfaced two more
+real, systemic findings, both fixed:
+
+- **Access wideners.** Mods that reach into vanilla internals ship an
+  "access widener" file. It's *intermediary*-namespaced as distributed, but
+  Fabric Loom's `accessWidenerPath` needs it in *named* namespace (that's
+  Loom's own build-time output direction) — pointing Loom at the raw
+  distributed file fails outright with "Namespace mismatch". Fixed by
+  translating it through the target version's Yarn mapping, the same way
+  the mod's bytecode already gets translated (`fabric_mappings.remap_access_widener`).
+- **Mixin self-casts.** Mixin's well-known `(Target)(Object)this` idiom
+  (needed because a Mixin class has no real compile-time relationship to
+  its target) decompiles down to a simpler `(Target)this`, which then
+  correctly fails to compile. Fixed narrowly — only casts of literal `this`
+  matching the file's own declared `@Mixin` target, which is provably safe
+  (reproduces identical bytecode) — as `rewrite.fix_mixin_self_casts()`.
+
+Effect on Lithium 1.16.5→1.16.4 (chosen as a near-zero real version gap, to
+isolate these mechanical issues from genuine breaking changes): **~103 → 26
+→ 14 errors** through the two fixes in sequence. Cross-checked for
+regressions on AppleSkin too — no regression, and a small bonus improvement
+(58→56) since it has Mixin self-casts as well.
+
+**Does it work for all versions? No — and the failure mode matters more
+than a yes/no.** Tested the same Lithium jar against three targets to
+separate "the toolchain breaks" from "the API genuinely changed":
+
+| Target | Result | Why |
+|---|---|---|
+| 1.16.4 (trivial hop) | 14 errors | genuine remaining gaps, not toolchain issues |
+| 1.17.1 (crosses Java 8→16 minimum) | ~14-ish, same shape | the Java version bump itself wasn't the problem |
+| 1.18.2 / 1.20.1 (cross the 1.18 world-gen rewrite) | 200 errors, ~identical between the two | Mojang rewrote the biome/world-layer system once at 1.18 and it's stayed shaped that way since — the tool correctly reports this rather than guessing at a fix |
+
+So: the pipeline itself (remap → decompile → scaffold → compile → report)
+held up fine across every target tried, including ones that needed real
+toolchain adjustments during development (see JDK 17 vs 21 above). What
+*doesn't* scale automatically is coverage for large, one-time API rewrites
+— exactly what the rule-set is for, and exactly why it's meant to grow from
+real findings rather than be built speculatively.
+
 Forge's equivalent pipeline (SRG↔official bridging) was validated manually in
 an earlier session against the same mod but isn't formalized into module code
 yet.

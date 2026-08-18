@@ -163,15 +163,46 @@ def scaffold_fabric_project(
         encoding="utf-8",
     )
 
-    (project_dir / "build.gradle").write_text(_BUILD_GRADLE_TEMPLATE, encoding="utf-8")
+    # Mods that poke deep into vanilla internals (Lithium is the case that
+    # found this) ship an "access widener" file — declared in their
+    # fabric.mod.json's "accessWidener" field — that Loom applies to widen
+    # specific vanilla classes/members' visibility for the *dev-time* jar.
+    # Without wiring this in, plain javac correctly rejects code that
+    # references now-inaccessible internals, which looks exactly like a
+    # cross-version breaking change but isn't one — verified by hitting
+    # this on a hop with almost no real version gap (1.16.5 -> 1.16.4).
+    access_widener_files = list(Path(decompiled_source_dir).glob("*.accesswidener"))
+    access_widener_name = access_widener_files[0].name if access_widener_files else None
+
+    (project_dir / "build.gradle").write_text(
+        _build_gradle_text(access_widener_name), encoding="utf-8"
+    )
 
     _write_gradle_wrapper(project_dir, cache_dir)
     _populate_sources(project_dir, decompiled_source_dir)
 
+    if access_widener_name:
+        # accessWidenerPath must be "named"-namespace (see the comment
+        # above) — the copy _populate_sources just placed is still whatever
+        # namespace it shipped in (normally "intermediary"), so translate
+        # it in place using the target version's own Yarn mapping.
+        aw_path = project_dir / "src" / "main" / "resources" / access_widener_name
+        target_yarn = fabric_mappings.get_yarn_mapping(minecraft_version, cache_dir)
+        aw_path.write_text(
+            fabric_mappings.remap_access_widener(aw_path.read_text(encoding="utf-8"), target_yarn),
+            encoding="utf-8",
+        )
+
     return project_dir
 
 
-_BUILD_GRADLE_TEMPLATE = f"""\
+def _build_gradle_text(access_widener_name: str | None) -> str:
+    loom_block = (
+        f'loom {{\n\taccessWidenerPath = file("src/main/resources/{access_widener_name}")\n}}\n\n'
+        if access_widener_name
+        else ""
+    )
+    return f"""\
 plugins {{
 \tid 'fabric-loom' version '{FABRIC_LOOM_VERSION}'
 }}
@@ -188,7 +219,7 @@ base {{
 \tarchivesName = project.archives_base_name
 }}
 
-repositories {{
+{loom_block}repositories {{
 \tmavenCentral()
 }}
 

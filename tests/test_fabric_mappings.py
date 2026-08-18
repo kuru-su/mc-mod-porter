@@ -1,6 +1,10 @@
 import pytest
 
-from modporter.fabric_mappings import parse_tiny_v2
+from modporter.fabric_mappings import (
+    AccessWidenerFormatError,
+    parse_tiny_v2,
+    remap_access_widener,
+)
 
 # A trimmed-down but structurally faithful sample of real Tiny v2 output
 # (modeled directly on Yarn's actual mappings/mappings.tiny for 1.15.2),
@@ -104,3 +108,85 @@ def test_three_namespace_file():
     f = result.fields[0]
     assert f.names["official"] == "a"
     assert f.names["named"] == "exhaustion"
+
+
+# --- remap_access_widener ---------------------------------------------------
+
+SAMPLE_ACCESS_WIDENER = """\
+accessWidener\tv1\tintermediary
+accessible\tclass\tnet/minecraft/class_1657
+accessible\tmethod\tnet/minecraft/class_1657\tmethod_7589\t()F
+accessible\tfield\tnet/minecraft/class_1657\tfield_7752\tF
+"""
+
+
+def test_remap_access_widener_translates_header_namespace():
+    result = remap_access_widener(SAMPLE_ACCESS_WIDENER, parse_tiny_v2(SAMPLE_TINY_V2))
+    assert result.splitlines()[0] == "accessWidener\tv1\tnamed"
+
+
+def test_remap_access_widener_translates_class_entry():
+    result = remap_access_widener(SAMPLE_ACCESS_WIDENER, parse_tiny_v2(SAMPLE_TINY_V2))
+    assert "accessible\tclass\tnet/minecraft/entity/player/PlayerEntity" in result.splitlines()
+
+
+def test_remap_access_widener_translates_method_entry_and_descriptor():
+    result = remap_access_widener(SAMPLE_ACCESS_WIDENER, parse_tiny_v2(SAMPLE_TINY_V2))
+    lines = result.splitlines()
+    method_line = next(l for l in lines if l.startswith("accessible\tmethod"))
+    assert method_line == (
+        "accessible\tmethod\tnet/minecraft/entity/player/PlayerEntity\tgetSaturationLevel\t()F"
+    )
+
+
+def test_remap_access_widener_translates_field_entry():
+    result = remap_access_widener(SAMPLE_ACCESS_WIDENER, parse_tiny_v2(SAMPLE_TINY_V2))
+    lines = result.splitlines()
+    field_line = next(l for l in lines if l.startswith("accessible\tfield"))
+    assert field_line == "accessible\tfield\tnet/minecraft/entity/player/PlayerEntity\texhaustion\tF"
+
+
+def test_remap_access_widener_translates_descriptor_class_refs():
+    aw = (
+        "accessWidener\tv1\tintermediary\n"
+        "accessible\tmethod\tnet/minecraft/class_1702\tmethod_7586\t()Lnet/minecraft/class_1657;\n"
+    )
+    result = remap_access_widener(aw, parse_tiny_v2(SAMPLE_TINY_V2))
+    assert "()Lnet/minecraft/entity/player/PlayerEntity;" in result
+
+
+def test_remap_access_widener_leaves_unresolvable_symbol_unchanged():
+    # A symbol not present in the target mapping (genuinely removed/renamed,
+    # not just a stable rename) should pass through as-is rather than be
+    # dropped — it'll surface as a real compile error downstream instead of
+    # silently vanishing.
+    aw = "accessWidener\tv1\tintermediary\naccessible\tclass\tnet/minecraft/class_99999\n"
+    result = remap_access_widener(aw, parse_tiny_v2(SAMPLE_TINY_V2))
+    assert "net/minecraft/class_99999" in result
+
+
+def test_remap_access_widener_preserves_comments_and_blank_lines():
+    aw = (
+        "accessWidener\tv1\tintermediary\n"
+        "# a comment\n"
+        "\n"
+        "accessible\tclass\tnet/minecraft/class_1657\n"
+    )
+    result = remap_access_widener(aw, parse_tiny_v2(SAMPLE_TINY_V2))
+    assert "# a comment" in result.splitlines()
+
+
+def test_remap_access_widener_rejects_missing_header():
+    with pytest.raises(AccessWidenerFormatError):
+        remap_access_widener("not a real file\n", parse_tiny_v2(SAMPLE_TINY_V2))
+
+
+def test_remap_access_widener_rejects_empty_input():
+    with pytest.raises(AccessWidenerFormatError):
+        remap_access_widener("", parse_tiny_v2(SAMPLE_TINY_V2))
+
+
+def test_remap_access_widener_noop_when_already_target_namespace():
+    aw = "accessWidener\tv1\tnamed\naccessible\tclass\tnet/minecraft/entity/player/PlayerEntity\n"
+    result = remap_access_widener(aw, parse_tiny_v2(SAMPLE_TINY_V2))
+    assert result == aw

@@ -15,7 +15,7 @@ from modporter.build import BuildToolingUnavailable, compile_project
 from modporter.decompile import DecompileError, DecompilerUnavailable, decompile_jar
 from modporter.jarinfo import NotAModJar, guess_source_mc_versions, inspect_jar
 from modporter.remap import RemapError, port_fabric_mod_source
-from modporter.rewrite import apply_rules
+from modporter.rewrite import apply_rules, fix_mixin_self_casts
 from modporter.scaffold import FabricApiVersionUnavailable, latest_fabric_api_version_for, scaffold_fabric_project
 
 
@@ -111,7 +111,9 @@ def _cmd_port(args: argparse.Namespace) -> int:
 
     print("[3/5] applying known breaking-change fixes...")
     rewrite_report = apply_rules(src_dir)
-    print(f"      {rewrite_report.summary_line()}")
+    print(f"      rules: {rewrite_report.summary_line()}")
+    cast_report = fix_mixin_self_casts(src_dir)
+    print(f"      mixin self-casts: {cast_report.summary_line()}")
 
     print("[4/5] scaffolding target project...")
     try:

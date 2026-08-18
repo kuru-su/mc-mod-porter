@@ -24,6 +24,7 @@ wired up.
 
 from __future__ import annotations
 
+import re
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -214,3 +215,110 @@ def get_intermediary_mapping(
 
 def get_yarn_mapping(version_id: str, cache_dir: Path = DEFAULT_CACHE_DIR) -> TinyMappingSet:
     return parse_tiny_v2(fetch_yarn_tiny(version_id, cache_dir))
+
+
+# --- Access widener remapping -----------------------------------------------
+#
+# Found while porting a mod (Lithium) that reaches deep into vanilla
+# internals: a published mod jar's accesswidener file is namespaced
+# "intermediary" (that's Loom's own build-time output format), but Loom's
+# `accessWidenerPath` build.gradle setting expects a "named"-namespace
+# *source* file and remaps it to intermediary itself when building — see
+# https://wiki.fabricmc.net/tutorial:accesswidening. Pointing Loom at an
+# already-intermediary file fails with "Namespace mismatch, expected named
+# got intermediary" — a real error hit during development, not a guess.
+#
+# So: to reuse a mod's own accesswidener when porting, we have to translate
+# it from intermediary back to the target version's named identifiers
+# ourselves, the same way we do for the jar's actual bytecode.
+
+_DESCRIPTOR_CLASS_REF_RE = re.compile(r"L([^;]+);")
+
+
+def _remap_descriptor_class_refs(descriptor: str, class_map: dict[str, str]) -> str:
+    return _DESCRIPTOR_CLASS_REF_RE.sub(
+        lambda m: f"L{class_map.get(m.group(1), m.group(1))};", descriptor
+    )
+
+
+class AccessWidenerFormatError(ValueError):
+    """Raised when the input doesn't look like a v1/v2 access widener file."""
+
+
+def remap_access_widener(
+    text: str, mapping: TinyMappingSet, to_namespace: str = "named"
+) -> str:
+    """Translates an access widener's entries from whatever namespace its
+    header declares (normally "intermediary" for one pulled out of a
+    published jar) into to_namespace, using mapping (get a target version's
+    Yarn mapping via get_yarn_mapping() for the normal porting case).
+
+    Entries whose symbol can't be found in the target mapping (a genuinely
+    removed/renamed member, not just a stable rename) are left with their
+    original identifier rather than dropped — that will show up as a
+    correctly-reported "cannot find symbol" compile error later, same as
+    everywhere else in this pipeline, rather than silently vanishing."""
+    lines = text.splitlines()
+    if not lines:
+        raise AccessWidenerFormatError("empty file")
+
+    header = lines[0].split("\t")
+    if len(header) < 3 or header[0] != "accessWidener":
+        raise AccessWidenerFormatError(
+            "missing 'accessWidener\\t<version>\\t<namespace>' header line"
+        )
+    from_namespace = header[2]
+
+    if from_namespace not in mapping.namespaces or to_namespace not in mapping.namespaces:
+        raise AccessWidenerFormatError(
+            f"mapping has namespaces {mapping.namespaces}, but file needs "
+            f"'{from_namespace}' -> '{to_namespace}'"
+        )
+
+    if from_namespace == to_namespace:
+        return text
+
+    class_map = {
+        c[from_namespace]: c[to_namespace]
+        for c in mapping.classes
+        if from_namespace in c and to_namespace in c
+    }
+
+    out_lines = [f"accessWidener\t{header[1]}\t{to_namespace}"]
+    for line in lines[1:]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            out_lines.append(line)
+            continue
+
+        parts = line.split("\t")
+        if len(parts) < 3:
+            out_lines.append(line)  # tolerate anything we don't recognize
+            continue
+
+        access, member_kind, owner = parts[0], parts[1], parts[2]
+        new_owner = class_map.get(owner, owner)
+
+        if member_kind == "class" or len(parts) < 5:
+            out_lines.append("\t".join([access, member_kind, new_owner, *parts[3:]]))
+            continue
+
+        name, descriptor = parts[3], parts[4]
+        candidates = (
+            mapping.find_method(from_namespace, name)
+            if member_kind == "method"
+            else mapping.find_field(from_namespace, name)
+        )
+        match = next(
+            (
+                m
+                for m in candidates
+                if m.owner_names.get(from_namespace) == owner and m.descriptor == descriptor
+            ),
+            None,
+        )
+        new_name = match.names.get(to_namespace, name) if match else name
+        new_descriptor = _remap_descriptor_class_refs(descriptor, class_map)
+        out_lines.append("\t".join([access, member_kind, new_owner, new_name, new_descriptor]))
+
+    return "\n".join(out_lines) + "\n"
