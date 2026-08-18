@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+tools/*.jar
+cache/*
+!cache/.gitkeep
+work/*
+!work/.gitkeep
+*.egg-info/
+.pytest_cache/

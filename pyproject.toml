@@ -1,0 +1,17 @@
+[project]
+name = "mc-mod-porter"
+version = "0.1.0"
+description = "Migration assistant for porting Minecraft mods between versions"
+requires-python = ">=3.11"
+dependencies = [
+    "requests>=2.31",
+    "rich>=13.7",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["modporter*"]
