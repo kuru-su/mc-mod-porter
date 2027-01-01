@@ -1,11 +1,14 @@
+import shutil
+import struct
 import subprocess
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 from modporter.classfile import JarSymbolSummary
-from modporter.remap import RemapError, RemapReport, _run, port_fabric_mod_source
+from modporter.remap import RemapError, RemapReport, _cached, _run, _unbundled_server_jar, port_fabric_mod_source
 
 
 def test_summary_line_counts_resolved_symbols():
@@ -54,7 +57,7 @@ def test_run_raises_remap_error_on_failure():
     with patch("modporter.tools.run_tool", return_value=fake_result) as mock_run:
         with pytest.raises(RemapError, match="boom: something broke"):
             _run("fake-tool", ["--arg"], Path("tools"), "doing a thing")
-        mock_run.assert_called_once_with("fake-tool", ["--arg"], tools_dir=Path("tools"), check=False)
+        mock_run.assert_called_once_with("fake-tool", ["--arg"], tools_dir=Path("tools"))
 
 
 def test_run_returns_result_on_success():
@@ -75,17 +78,58 @@ def test_run_error_message_includes_step_description():
             _run("fake-tool", [], Path("tools"), "doing a thing")
 
 
-def test_port_fabric_mod_source_delegates_with_target_version_as_the_mapping_version():
-    # The whole point of this wrapper is that it passes the *target*
-    # version straight through as the mapping version, not the mod's own
-    # original version — that's what lets a plain Yarn rename (e.g. a
-    # package move) resolve for free instead of needing a rule.
-    with patch("modporter.remap.remap_fabric_mod_to_named") as mock_remap:
-        mock_remap.return_value = "sentinel-report"
-        result = port_fabric_mod_source(Path("MyMod.jar"), "1.16.5")
+def _jar_referencing(tmp_path, class_name):
+    name = class_name.encode()
+    # Smallest thing the constant-pool reader accepts: header + one Utf8.
+    data = b"\xca\xfe\xba\xbe\0\0\0\x34" + struct.pack(">HBH", 2, 1, len(name)) + name
+    jar = tmp_path / "mod.jar"
+    with zipfile.ZipFile(jar, "w") as zf:
+        zf.writestr("a/B.class", data)
+    return jar
 
-    mock_remap.assert_called_once()
-    args = mock_remap.call_args.args
-    assert args[0] == Path("MyMod.jar")
-    assert args[1] == "1.16.5"
-    assert result == "sentinel-report"
+
+def test_mod_with_mojang_names_needs_no_remap(tmp_path):
+    jar = _jar_referencing(tmp_path, "net/minecraft/client/Minecraft")
+    assert port_fabric_mod_source(jar, "26.2").output_jar == jar
+
+
+def test_mod_with_mojang_names_cannot_go_back_to_obfuscated_versions(tmp_path):
+    jar = _jar_referencing(tmp_path, "net/minecraft/client/Minecraft")
+    with pytest.raises(RemapError, match="not supported"):
+        port_fabric_mod_source(jar, "1.21.1")
+
+
+def test_remaps_with_the_target_versions_mapping(tmp_path):
+    jar = _jar_referencing(tmp_path, "net/minecraft/class_310")
+    out = tmp_path / "out.jar"
+
+    def fake_run(tool, args, tools_dir, step):
+        assert str(tmp_path / "target.tiny") in args
+        shutil.copy(jar, out)
+
+    with (
+        patch("modporter.remap.build_intermediary_vanilla_jar") as vanilla,
+        patch("modporter.fabric_mappings.named_tiny_path", return_value=tmp_path / "target.tiny"),
+        patch("modporter.remap._run", side_effect=fake_run),
+    ):
+        port_fabric_mod_source(jar, "1.16.5", output_path=out)
+    assert vanilla.call_args.args[0] == "1.16.5"
+
+
+def test_cached_leaves_nothing_behind_when_the_tool_fails(tmp_path):
+    def broken(out):
+        out.write_bytes(b"half a jar")
+        raise RemapError("killed")
+
+    with pytest.raises(RemapError):
+        _cached(tmp_path / "x.jar", broken)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_server_jar_is_taken_out_of_the_bundle(tmp_path):
+    bundle = tmp_path / "server.jar"
+    with zipfile.ZipFile(bundle, "w") as zf:
+        zf.writestr("META-INF/libraries/lib.jar", b"no")
+        zf.writestr("META-INF/versions/1.20.1/server-1.20.1.jar", b"the real one")
+    with patch("modporter.mappings.fetch_vanilla_jar", return_value=bundle):
+        assert _unbundled_server_jar("1.20.1", tmp_path).read_bytes() == b"the real one"

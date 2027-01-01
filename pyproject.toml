@@ -1,14 +1,31 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "mc-mod-porter"
-version = "0.1.0"
-description = "Migration assistant for porting Minecraft mods between versions"
+description = "Port compiled Fabric mods to another Minecraft version: remap, decompile, fix, rebuild, and report what is left"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = []
+dynamic = ["version"]
+
+[project.urls]
+Repository = "https://github.com/kuru-su/mc-mod-porter"
+
+[project.scripts]
+modporter = "modporter.cli:main"
 
 [project.optional-dependencies]
-dev = [
-    "pytest>=8.0",
-]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools.dynamic]
+version = { attr = "modporter.__version__" }
 
 [tool.setuptools.packages.find]
 include = ["modporter*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

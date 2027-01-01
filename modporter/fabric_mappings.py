@@ -1,25 +1,18 @@
 """Fetch and parse Fabric's mapping data: Intermediary (obfuscated <-> stable
-per-version identifier) and Yarn (intermediary <-> human-readable).
+identifier) and Yarn (intermediary <-> human-readable).
 
 Both are published officially by FabricMC:
   - Version listings: meta.fabricmc.net (JSON API)
   - Actual mapping jars: maven.fabricmc.net
 
-Unlike Forge (see modporter/mappings.py + modporter/README notes on SRG),
-Fabric mods are reobfuscated for distribution to *Intermediary* names, and
-Yarn mapping files are published directly as intermediary<->named — no
-separate merge/chain step is needed to get from a mod jar's real symbols to
-human-readable ones. This was verified against a real mod (AppleSkin) — see
-work/ scratch scripts from that session for the validation trace.
+Fabric mods for Minecraft up to 1.21.11 are distributed with Intermediary
+names, which stay the same between versions for members that persist. So a
+mod is ported by naming its Intermediary symbols with the *target* version's
+mapping: plain renames resolve for free.
 
-Caveat found during that validation: mods using Mixin (very common in the
-Fabric ecosystem) declare @Shadow fields/methods whose *names themselves*
-are the target-resolution mechanism (matched against a "refmap" JSON at mod
-load time). A generic bytecode remapper correctly leaves these names alone,
-which means a small number of symbols in a Mixin-heavy mod won't come out
-"named" the way ordinary method/field references do. That's expected
-behavior, not a parsing bug — see modporter/remap.py notes once that's
-wired up.
+Minecraft 26.1+ has no Yarn and no Intermediary: it ships with Mojang's real
+names. For those targets we name Intermediary symbols with Mojang's names
+from the last obfuscated version instead (mojang_named_tiny).
 """
 
 from __future__ import annotations
@@ -29,17 +22,20 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from modporter import mappings
 from modporter.mappings import DEFAULT_CACHE_DIR, MappingUnavailable
-from modporter.net import fetch_bytes, fetch_json
+from modporter.net import LISTING_MAX_AGE, fetch_bytes, fetch_json, write_atomic
 
 META_BASE = "https://meta.fabricmc.net/v2/versions"
 MAVEN_BASE = "https://maven.fabricmc.net"
 
+LAST_OBFUSCATED_VERSION = "1.21.11"
 
 def has_intermediary(version_id: str, cache_dir: Path = DEFAULT_CACHE_DIR) -> bool:
     data = fetch_json(
         f"{META_BASE}/intermediary/{version_id}",
         cache_dir / "fabric" / f"intermediary-{version_id}.json",
+        max_age=LISTING_MAX_AGE,
     )
     return bool(data)
 
@@ -50,7 +46,9 @@ def latest_yarn_build(version_id: str, cache_dir: Path = DEFAULT_CACHE_DIR) -> d
     'net.fabricmc:yarn:1.15.2+build.17', 'version': '1.15.2+build.17', ...}
     """
     data = fetch_json(
-        f"{META_BASE}/yarn/{version_id}", cache_dir / "fabric" / f"yarn-{version_id}.json"
+        f"{META_BASE}/yarn/{version_id}",
+        cache_dir / "fabric" / f"yarn-{version_id}.json",
+        max_age=LISTING_MAX_AGE,
     )
     if not data:
         raise MappingUnavailable(
@@ -79,8 +77,7 @@ def _download_tiny_from_maven_jar(
         return tiny_cache.read_text(encoding="utf-8")
     with zipfile.ZipFile(cache_path) as zf:
         text = zf.read("mappings/mappings.tiny").decode("utf-8")
-    tiny_cache.parent.mkdir(parents=True, exist_ok=True)
-    tiny_cache.write_text(text, encoding="utf-8")
+    write_atomic(tiny_cache, text.encode("utf-8"))
     return text
 
 
@@ -138,16 +135,6 @@ class TinyMappingSet:
     classes: list[dict[str, str]] = field(default_factory=list)
     methods: list[TinyMethod] = field(default_factory=list)
     fields: list[TinyField] = field(default_factory=list)
-
-    def class_index(self, namespace: str) -> dict[str, dict[str, str]]:
-        """Lookup table: name-in-`namespace` -> full per-namespace name dict."""
-        return {c[namespace]: c for c in self.classes if namespace in c}
-
-    def find_method(self, namespace: str, name: str) -> list[TinyMethod]:
-        return [m for m in self.methods if m.names.get(namespace) == name]
-
-    def find_field(self, namespace: str, name: str) -> list[TinyField]:
-        return [f for f in self.fields if f.names.get(namespace) == name]
 
 
 def _indent_depth(line: str) -> int:
@@ -207,118 +194,176 @@ def parse_tiny_v2(text: str) -> TinyMappingSet:
     return result
 
 
-def get_intermediary_mapping(
-    version_id: str, cache_dir: Path = DEFAULT_CACHE_DIR
-) -> TinyMappingSet:
-    return parse_tiny_v2(fetch_intermediary_tiny(version_id, cache_dir))
+# --- Mapping selection -------------------------------------------------------
 
 
-def get_yarn_mapping(version_id: str, cache_dir: Path = DEFAULT_CACHE_DIR) -> TinyMappingSet:
-    return parse_tiny_v2(fetch_yarn_tiny(version_id, cache_dir))
+def mapping_version(target_version_id: str) -> str:
+    """The obfuscated version whose mappings name a mod for this target."""
+    if mappings.is_unobfuscated(target_version_id):
+        return LAST_OBFUSCATED_VERSION
+    return target_version_id
 
 
-# --- Access widener remapping -----------------------------------------------
-#
-# Found while porting a mod (Lithium) that reaches deep into vanilla
-# internals: a published mod jar's accesswidener file is namespaced
-# "intermediary" (that's Loom's own build-time output format), but Loom's
-# `accessWidenerPath` build.gradle setting expects a "named"-namespace
-# *source* file and remaps it to intermediary itself when building — see
-# https://wiki.fabricmc.net/tutorial:accesswidening. Pointing Loom at an
-# already-intermediary file fails with "Namespace mismatch, expected named
-# got intermediary" — a real error hit during development, not a guess.
-#
-# So: to reuse a mod's own accesswidener when porting, we have to translate
-# it from intermediary back to the target version's named identifiers
-# ourselves, the same way we do for the jar's actual bytecode.
+def named_tiny_path(target_version_id: str, cache_dir: Path = DEFAULT_CACHE_DIR) -> Path:
+    """Path of the intermediary -> named Tiny file to use for this target."""
+    if mappings.is_unobfuscated(target_version_id):
+        return mojang_named_tiny(LAST_OBFUSCATED_VERSION, cache_dir)
+    fetch_yarn_tiny(target_version_id, cache_dir)
+    build = latest_yarn_build(target_version_id, cache_dir)
+    return cache_dir / "fabric" / "tiny" / f"yarn-{build['version']}.tiny"
+
 
 _DESCRIPTOR_CLASS_REF_RE = re.compile(r"L([^;]+);")
+_PRIMITIVES = {
+    "void": "V", "boolean": "Z", "byte": "B", "char": "C", "short": "S",
+    "int": "I", "long": "J", "float": "F", "double": "D",
+}  # fmt: skip
 
 
-def _remap_descriptor_class_refs(descriptor: str, class_map: dict[str, str]) -> str:
-    return _DESCRIPTOR_CLASS_REF_RE.sub(
-        lambda m: f"L{class_map.get(m.group(1), m.group(1))};", descriptor
-    )
+def _java_type_to_descriptor(java_type: str, class_map: dict[str, str]) -> str:
+    base = java_type.rstrip("[]")
+    dimensions = (len(java_type) - len(base)) // 2
+    descriptor = _PRIMITIVES.get(base) or f"L{class_map.get(base, base).replace('.', '/')};"
+    return "[" * dimensions + descriptor
 
 
-class AccessWidenerFormatError(ValueError):
-    """Raised when the input doesn't look like a v1/v2 access widener file."""
-
-
-def remap_access_widener(
-    text: str, mapping: TinyMappingSet, to_namespace: str = "named"
+def join_mojang_names(
+    intermediary: TinyMappingSet, mojang_sides: list[mappings.MappingSet]
 ) -> str:
-    """Translates an access widener's entries from whatever namespace its
-    header declares (normally "intermediary" for one pulled out of a
-    published jar) into to_namespace, using mapping (get a target version's
-    Yarn mapping via get_yarn_mapping() for the normal porting case).
+    """Joins obfuscated->intermediary with Mojang's obfuscated->official names
+    into Tiny v2 text mapping intermediary -> named. Symbols without a Mojang
+    name keep their intermediary one."""
+    class_names: dict[str, str] = {}
+    member_names: dict[tuple[str, str, str], str] = {}
+    for side in mojang_sides:
+        for obf, official in side.class_obf_to_official.items():
+            class_names[obf.replace(".", "/")] = official.replace(".", "/")
+        for m in side.members:
+            descriptor = _java_type_to_descriptor(
+                m.return_or_field_type, side.class_official_to_obf
+            )
+            if m.is_method:
+                params = "".join(
+                    _java_type_to_descriptor(p, side.class_official_to_obf)
+                    for p in m.params.split(",")
+                    if p
+                )
+                descriptor = f"({params}){descriptor}"
+            key = (m.obf_class.replace(".", "/"), m.obf_name, descriptor)
+            member_names[key] = m.official_name
 
-    Entries whose symbol can't be found in the target mapping (a genuinely
-    removed/renamed member, not just a stable rename) are left with their
-    original identifier rather than dropped — that will show up as a
-    correctly-reported "cannot find symbol" compile error later, same as
-    everywhere else in this pipeline, rather than silently vanishing."""
-    lines = text.splitlines()
-    if not lines:
-        raise AccessWidenerFormatError("empty file")
+    to_intermediary = {c["official"]: c["intermediary"] for c in intermediary.classes}
 
-    header = lines[0].split("\t")
-    if len(header) < 3 or header[0] != "accessWidener":
-        raise AccessWidenerFormatError(
-            "missing 'accessWidener\\t<version>\\t<namespace>' header line"
+    def member_lines(kind: str, members: list) -> dict[str, list[str]]:
+        by_owner: dict[str, list[str]] = {}
+        for m in members:
+            owner, obf_name = m.owner_names["official"], m.names["official"]
+            name = member_names.get((owner, obf_name, m.descriptor), m.names["intermediary"])
+            descriptor = _DESCRIPTOR_CLASS_REF_RE.sub(
+                lambda ref: f"L{to_intermediary.get(ref.group(1), ref.group(1))};", m.descriptor
+            )
+            by_owner.setdefault(owner, []).append(
+                f"\t{kind}\t{descriptor}\t{m.names['intermediary']}\t{name}"
+            )
+        return by_owner
+
+    methods = member_lines("m", intermediary.methods)
+    fields = member_lines("f", intermediary.fields)
+    lines = ["tiny\t2\t0\tintermediary\tnamed"]
+    for c in intermediary.classes:
+        obf = c["official"]
+        lines.append(f"c\t{c['intermediary']}\t{class_names.get(obf, c['intermediary'])}")
+        lines += methods.get(obf, []) + fields.get(obf, [])
+    return "\n".join(lines) + "\n"
+
+
+def mojang_named_tiny(version_id: str, cache_dir: Path = DEFAULT_CACHE_DIR) -> Path:
+    dest = cache_dir / "fabric" / "tiny" / f"mojang-{version_id}.tiny"
+    if not dest.exists():
+        text = join_mojang_names(
+            parse_tiny_v2(fetch_intermediary_tiny(version_id, cache_dir)),
+            [mappings.get_mapping_set(version_id, side, cache_dir) for side in ("client", "server")],
         )
-    from_namespace = header[2]
+        write_atomic(dest, text.encode("utf-8"))
+    return dest
 
-    if from_namespace not in mapping.namespaces or to_namespace not in mapping.namespaces:
+
+# --- Translating names in text -----------------------------------------------
+
+
+class NameTranslator:
+    """Replaces Intermediary names inside text (decompiled source, Mixin
+    strings, access wideners) with the target's readable names.
+
+    Safe as plain token replacement because Intermediary numbers are globally
+    unique. Names the target doesn't have are left alone: they are members
+    that version removed or replaced, and need a human."""
+
+    _CLASS_RE = re.compile(r"net([/.])minecraft\1class_\d+(?:\$\w+)*")
+    _MEMBER_RE = re.compile(r"\b(?:method|field|comp)_\d+\b")
+    _LEFTOVER_RE = re.compile(r"\b(?:class|method|field|comp)_\d+\b")
+
+    def __init__(self, mapping: TinyMappingSet, existing: TinyMappingSet | None = None):
+        """existing: the target's Intermediary listing. Yarn hasn't named every
+        member; an unnamed one keeps its Intermediary name and is not missing."""
+        self._classes = {c["intermediary"]: c["named"] for c in mapping.classes}
+        self._members = {
+            m.names["intermediary"]: m.names["named"]
+            for m in (*mapping.methods, *mapping.fields)
+            if m.names.get("named")
+        }
+        self._existing = set()
+        if existing:
+            self._existing = {c["intermediary"].split("/")[-1] for c in existing.classes}
+            self._existing |= {
+                m.names["intermediary"] for m in (*existing.methods, *existing.fields)
+            }
+
+    @classmethod
+    def for_target(
+        cls, target_version_id: str, cache_dir: Path = DEFAULT_CACHE_DIR
+    ) -> NameTranslator:
+        path = named_tiny_path(target_version_id, cache_dir)
+        existing = None
+        if not mappings.is_unobfuscated(target_version_id):
+            existing = parse_tiny_v2(fetch_intermediary_tiny(target_version_id, cache_dir))
+        return cls(parse_tiny_v2(path.read_text(encoding="utf-8")), existing)
+
+    def missing(self, text: str) -> list[str]:
+        """Intermediary names left in translated text that the target lacks."""
+        found = dict.fromkeys(self._LEFTOVER_RE.findall(text))
+        return [name for name in found if name not in self._existing]
+
+    def _class_name(self, match: re.Match) -> str:
+        separator = match.group(1)
+        name = match.group(0).replace(".", "/")
+        outer, nested = name, ""
+        while outer not in self._classes and "$" in outer:
+            outer, _, last = outer.rpartition("$")
+            nested = f"${last}{nested}"
+        return (self._classes.get(outer, outer) + nested).replace("/", separator)
+
+    def members(self, text: str) -> str:
+        return self._MEMBER_RE.sub(lambda m: self._members.get(m.group(0), m.group(0)), text)
+
+    def translate(self, text: str) -> str:
+        return self.members(self._CLASS_RE.sub(self._class_name, text))
+
+
+class AccessWidenerFormatError(MappingUnavailable):
+    """Raised when the input doesn't look like an access widener file."""
+
+
+def remap_access_widener(text: str, translator: NameTranslator, namespace: str) -> str:
+    """Published jars carry their access widener (or class tweaker) in the
+    intermediary namespace, but Loom wants the source form: "named" when it
+    remaps, "official" for 26.1+."""
+    header, _, body = text.partition("\n")
+    parts = header.split()
+    if len(parts) != 3 or parts[0] not in ("accessWidener", "classTweaker"):
         raise AccessWidenerFormatError(
-            f"mapping has namespaces {mapping.namespaces}, but file needs "
-            f"'{from_namespace}' -> '{to_namespace}'"
+            "access widener has no '<accessWidener|classTweaker> <version> <namespace>' header"
         )
-
-    if from_namespace == to_namespace:
+    if parts[2] != "intermediary":
         return text
-
-    class_map = {
-        c[from_namespace]: c[to_namespace]
-        for c in mapping.classes
-        if from_namespace in c and to_namespace in c
-    }
-
-    out_lines = [f"accessWidener\t{header[1]}\t{to_namespace}"]
-    for line in lines[1:]:
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            out_lines.append(line)
-            continue
-
-        parts = line.split("\t")
-        if len(parts) < 3:
-            out_lines.append(line)  # tolerate anything we don't recognize
-            continue
-
-        access, member_kind, owner = parts[0], parts[1], parts[2]
-        new_owner = class_map.get(owner, owner)
-
-        if member_kind == "class" or len(parts) < 5:
-            out_lines.append("\t".join([access, member_kind, new_owner, *parts[3:]]))
-            continue
-
-        name, descriptor = parts[3], parts[4]
-        candidates = (
-            mapping.find_method(from_namespace, name)
-            if member_kind == "method"
-            else mapping.find_field(from_namespace, name)
-        )
-        match = next(
-            (
-                m
-                for m in candidates
-                if m.owner_names.get(from_namespace) == owner and m.descriptor == descriptor
-            ),
-            None,
-        )
-        new_name = match.names.get(to_namespace, name) if match else name
-        new_descriptor = _remap_descriptor_class_refs(descriptor, class_map)
-        out_lines.append("\t".join([access, member_kind, new_owner, new_name, new_descriptor]))
-
-    return "\n".join(out_lines) + "\n"
+    return f"{parts[0]}\t{parts[1]}\t{namespace}\n{translator.translate(body)}"

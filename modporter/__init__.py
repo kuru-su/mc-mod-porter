@@ -3,4 +3,8 @@
 See the top-level README.md for what this tool does and does not do.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
+
+
+class ModPorterError(Exception):
+    """Base for every failure with a message meant for the user (no traceback)."""

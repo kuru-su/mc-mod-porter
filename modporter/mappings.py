@@ -5,12 +5,8 @@ launcher uses) — no auth, no scraping, just the documented version manifest
 and per-version JSON that list a `client_mappings`/`server_mappings` URL
 when one exists for that version (roughly 1.14.4 onward).
 
-This is *half* of what's needed to deobfuscate a Forge mod jar's bytecode:
-these mappings go obfuscated <-> official-readable. Pre-2021 Forge mod jars
-are reobfuscated to SRG names for methods/fields, which is a *separate*
-mapping (obfuscated <-> SRG, published by Forge as MCPConfig data). See
-modporter/remap.py for how the two get bridged (validated end-to-end
-against a real mod jar — see project history).
+These give a Fabric mod Mojang's real names, which is what Minecraft 26.1+
+uses directly: see fabric_mappings.mojang_named_tiny().
 
 Everything downloaded here is cached under cache/ so repeated runs (and
 repeated version lookups across a porting job) don't re-hit the network.
@@ -23,20 +19,37 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from modporter.net import USER_AGENT, fetch_bytes, fetch_text  # noqa: F401 (USER_AGENT re-exported)
+from modporter import ModPorterError
+from modporter.net import HOME_DIR, LISTING_MAX_AGE, fetch_bytes, fetch_text
 
 MANIFEST_URL = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json"
 
-DEFAULT_CACHE_DIR = Path(__file__).resolve().parent.parent / "cache"
+DEFAULT_CACHE_DIR = HOME_DIR / "cache"
 
 
-class MappingUnavailable(Exception):
+def version_key(version_id: str) -> tuple[int, ...]:
+    """'1.20.5' -> (1, 20, 5), '26.1' -> (26, 1): comparable release numbers."""
+    if not re.fullmatch(r"\d+(\.\d+)+", version_id):
+        raise MappingUnavailable(
+            f"'{version_id}' is not a release version number. Use e.g. '1.16.5' or "
+            "'26.1'; snapshots and pre-releases are not supported."
+        )
+    return tuple(int(part) for part in version_id.split("."))
+
+
+def is_unobfuscated(version_id: str) -> bool:
+    """Since 26.1 Minecraft ships with its real names, so there is no Yarn,
+    no Intermediary, and nothing to remap when building."""
+    return version_key(version_id) >= (26,)
+
+
+class MappingUnavailable(ModPorterError):
     """Raised when a version has no published Mojang mappings (pre-1.14.4),
     or the requested side (client/server) isn't published for it."""
 
 
 def get_version_manifest(cache_dir: Path = DEFAULT_CACHE_DIR, *, force: bool = False) -> dict:
-    text = fetch_text(MANIFEST_URL, cache_dir / "version_manifest_v2.json", force=force)
+    text = fetch_text(MANIFEST_URL, cache_dir / "version_manifest_v2.json", force=force, max_age=LISTING_MAX_AGE)
     return json.loads(text)
 
 
@@ -55,10 +68,15 @@ def get_version_meta(
     if entry is None:
         raise MappingUnavailable(
             f"'{version_id}' is not a known Minecraft version (checked Mojang's "
-            "version manifest). Check spelling — e.g. '1.16.5', not 'v1.16.5'."
+            "version manifest). Check spelling: '1.16.5', not 'v1.16.5'."
         )
     text = fetch_text(entry["url"], cache_dir / "versions" / f"{version_id}.json", force=force)
     return json.loads(text)
+
+
+def required_java_version(version_id: str, cache_dir: Path = DEFAULT_CACHE_DIR) -> int:
+    """The Java major version Mojang runs this release on (8, 16, 17, 21, 25)."""
+    return get_version_meta(version_id, cache_dir).get("javaVersion", {}).get("majorVersion", 8)
 
 
 def get_mapping_url(version_id: str, side: str, cache_dir: Path = DEFAULT_CACHE_DIR) -> str:
@@ -97,7 +115,7 @@ def fetch_vanilla_jar(
     if download is None:
         raise MappingUnavailable(f"Minecraft {version_id} has no published {side} jar.")
     dest = cache_dir / "vanilla" / f"{version_id}-{side}.jar"
-    fetch_bytes(download["url"], dest)
+    fetch_bytes(download["url"], dest, checksum=download.get("sha1"))
     return dest
 
 

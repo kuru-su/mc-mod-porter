@@ -106,7 +106,7 @@ def test_non_mod_jar(tmp_path):
 
 
 def test_missing_file(tmp_path):
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(NotAModJar, match="not found"):
         inspect_jar(tmp_path / "does-not-exist.jar")
 
 
@@ -145,6 +145,7 @@ def test_forge_jar_without_declared_mc_version_falls_back_to_filename(tmp_path):
         ("AppleSkin-mc1.15.2-forge-1.0.14.jar", "1.15.2"),
         ("examplemod-1.20.1-fabric-2.3.jar", "1.20.1"),
         ("mouse-tweaks-2.21-mc1.19.jar", "1.19"),
+        ("examplemod-26.1.2.jar", "26.1.2"),
         ("some-library-3.4.5.jar", None),  # mod's own version, not an MC version
     ],
 )

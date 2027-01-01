@@ -19,8 +19,10 @@ import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from modporter import ModPorterError
 
-class NotAModJar(Exception):
+
+class NotAModJar(ModPorterError):
     """Raised when the jar has none of the recognized mod-metadata files."""
 
 
@@ -55,7 +57,7 @@ class JarInfo:
 def _read_zip_text(zf: zipfile.ZipFile, name: str) -> str | None:
     try:
         with zf.open(name) as f:
-            return f.read().decode("utf-8")
+            return f.read().decode("utf-8-sig")
     except KeyError:
         return None
 
@@ -85,7 +87,7 @@ def _parse_forge_toml(text: str) -> list[ModEntry]:
 
 
 def _parse_fabric_json(text: str) -> list[ModEntry]:
-    data = json.loads(text)
+    data = json.loads(text, strict=False)
     depends = data.get("depends", {})
     mc_range = depends.get("minecraft")
     # The fabric.mod.json schema allows a dependency value to be either a
@@ -106,7 +108,7 @@ def _parse_fabric_json(text: str) -> list[ModEntry]:
 
 
 def _parse_quilt_json(text: str) -> list[ModEntry]:
-    data = json.loads(text)
+    data = json.loads(text, strict=False)
     ql = data.get("quilt_loader", {})
     mc_range = None
     for dep in ql.get("depends", []):
@@ -128,9 +130,15 @@ def _parse_quilt_json(text: str) -> list[ModEntry]:
 
 def inspect_jar(jar_path: str | Path) -> JarInfo:
     jar_path = Path(jar_path)
-    if not jar_path.exists():
-        raise FileNotFoundError(jar_path)
+    if not jar_path.is_file():
+        raise NotAModJar(f"file not found: {jar_path}")
+    try:
+        return _inspect(jar_path)
+    except (zipfile.BadZipFile, ValueError) as e:  # ValueError: broken JSON, TOML or UTF-8
+        raise NotAModJar(f"{jar_path.name}: cannot be read as a mod jar ({e})") from e
 
+
+def _inspect(jar_path: Path) -> JarInfo:
     with zipfile.ZipFile(jar_path) as zf:
         names = set(zf.namelist())
         class_count = sum(1 for n in names if n.endswith(".class"))
@@ -164,7 +172,7 @@ def inspect_jar(jar_path: str | Path) -> JarInfo:
         elif "mcmod.info" in names:
             text = _read_zip_text(zf, "mcmod.info")
             try:
-                raw = json.loads(text)
+                raw = json.loads(text, strict=False)
                 entries_raw = raw if isinstance(raw, list) else raw.get("modList", [])
             except (json.JSONDecodeError, AttributeError):
                 entries_raw = []
@@ -182,8 +190,8 @@ def inspect_jar(jar_path: str | Path) -> JarInfo:
         else:
             raise NotAModJar(
                 f"{jar_path.name}: no mods.toml, neoforge.mods.toml, fabric.mod.json, "
-                "quilt.mod.json, or mcmod.info found — not a recognized mod jar "
-                "(or it's obfuscated/repackaged in a way this tool doesn't handle yet)."
+                "quilt.mod.json, or mcmod.info found: not a recognized mod jar "
+                "(or it is packaged in a way this tool does not handle)."
             )
 
         return JarInfo(
@@ -196,15 +204,16 @@ def inspect_jar(jar_path: str | Path) -> JarInfo:
         )
 
 
-# Matches plausible Minecraft version numbers (1.7 through 1.21.x), guarding
+# Matches plausible Minecraft version numbers (1.7 through 1.21.x, and the
+# year-based ones from 26.1), guarding
 # against matching a fragment of the *mod's own* semver (e.g. the "1.0" in
 # "appleskin-1.0.14") by requiring the minor component to be a real MC
 # release line and not be glued to other digits.
 _MC_VERSION_RE = re.compile(
-    r"(?<![0-9.])1\.(?:7|8|9|1[0-9]|2[0-1])(?:\.\d{1,2})?(?![0-9])"
+    r"(?<![0-9.])(?:1\.(?:7|8|9|1[0-9]|2[0-1])|2[6-9]\.[1-9])(?:\.\d{1,2})?(?![0-9])"
 )
 _MC_VERSION_WITH_MC_PREFIX_RE = re.compile(
-    r"mc[-_]?(1\.(?:7|8|9|1[0-9]|2[0-1])(?:\.\d{1,2})?)", re.IGNORECASE
+    r"mc[-_]?((?:1\.(?:7|8|9|1[0-9]|2[0-1])|2[6-9]\.[1-9])(?:\.\d{1,2})?)", re.IGNORECASE
 )
 
 _SEMVER_RANGE_RE = re.compile(r"[\d]+\.[\d]+(?:\.[\d]+)?")
@@ -215,7 +224,6 @@ def guess_version_from_filename(filename: str) -> str | None:
     "mc1.15.2"-style convention common on Modrinth/CurseForge. This is a
     fallback for the (common) case where the mod's own metadata doesn't
     declare a minecraft dependency at all — see AppleSkin for an example.
-    Never trust this over an explicit --from-version the user supplies.
     """
     m = _MC_VERSION_WITH_MC_PREFIX_RE.search(filename)
     if m:
@@ -229,8 +237,7 @@ def guess_source_mc_versions(info: JarInfo) -> list[str]:
     jar's declared version range, e.g. "[1.15,1.16)" -> ["1.15", "1.16"].
 
     This is informational only — it does not resolve semver ranges against
-    the real list of released versions. `mappings.py` does that properly
-    once we need an exact version to fetch mappings for.
+    the real list of released versions.
     """
     entry = info.primary
     if entry is None or not entry.minecraft_version_range:

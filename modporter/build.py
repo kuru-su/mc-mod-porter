@@ -1,13 +1,8 @@
 """Drives a scaffolded project's Gradle wrapper and parses javac's output
 into a structured report, instead of a wall of text.
 
-Deliberately calls the wrapper jar directly (`java -cp gradle-wrapper.jar
-org.gradle.wrapper.GradleWrapperMain ...`) rather than shelling out to
-gradlew/gradlew.bat — avoids platform-specific shell-script quoting/exec
-issues and lets us pick which JDK runs Gradle explicitly (see
-tools.find_local_jdk_java; Loom needs a fairly recent Gradle+JDK to even
-resolve its own plugin, found by hitting the real version-mismatch errors
-during development — see scaffold.py's comments).
+Calls the wrapper jar directly rather than gradlew/gradlew.bat: that avoids
+platform-specific shell quoting, and lets us pick which JDK runs Gradle.
 """
 
 from __future__ import annotations
@@ -17,17 +12,20 @@ import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from modporter import tools
+from modporter import ModPorterError, tools
+
+# Loom itself needs Java 25, whatever the Minecraft version it builds for.
+MIN_GRADLE_JAVA = 25
 
 
-class BuildToolingUnavailable(Exception):
-    """Raised when no suitable local JDK is found to run Gradle itself."""
+class BuildToolingUnavailable(ModPorterError):
+    """Raised when the build can't be run at all."""
 
 
 @dataclass
 class CompileError:
     file: str
-    line: int | None
+    line: int
     message: str
 
 
@@ -36,71 +34,91 @@ class BuildReport:
     succeeded: bool
     raw_output: str
     errors: list[CompileError] = field(default_factory=list)
+    jar: Path | None = None
 
     def summary_line(self) -> str:
         if self.succeeded:
             return "BUILD SUCCEEDED"
-        return f"BUILD FAILED — {len(self.errors)} compile error(s)"
+        if self.errors:
+            return f"BUILD FAILED: {len(self.errors)} compile error(s)"
+        return "BUILD FAILED before compiling (not a code problem)"
+
+    @property
+    def gradle_failure(self) -> str:
+        """Gradle's own explanation, for failures that aren't compile errors."""
+        m = re.search(r"\* What went wrong:\n(.*?)\n\* Try:", self.raw_output, re.DOTALL)
+        return m.group(1).strip() if m else self.raw_output[-2000:].strip()
 
 
-# javac's standard one-error-per-line-plus-caret-plus-detail format:
-#   <path>:<line>: error: <message>
-_JAVAC_ERROR_RE = re.compile(r"^(?P<file>.+?):(?P<line>\d+): error: (?P<message>.+)$")
+# javac's format: "<path>:<line>: error: <message>", then the source line, a
+# caret, and for missing symbols "  symbol:   method foo(int)".
+_JAVAC_ERROR_RE = re.compile(r"^\s*(?P<file>\S.*?):(?P<line>\d+): error: (?P<message>.+)$")
+_SYMBOL_RE = re.compile(r"^\s*symbol:\s+(.+)$")
 
 
 def _parse_javac_errors(output: str) -> list[CompileError]:
-    # Gradle's console reprints a failed task's error output in its final
-    # "* What went wrong" summary as well as the live task log — found by
-    # comparing counts against javac's own "N errors" line, which disagreed
-    # with our parsed count on a real large port. Dedupe on (file, line,
-    # message) so the same real error reported twice doesn't look like two
-    # different problems.
-    seen: dict[tuple[str, int, str], CompileError] = {}
+    errors: list[CompileError] = []
     for line in output.splitlines():
-        m = _JAVAC_ERROR_RE.match(line)
-        if m:
-            key = (m.group("file"), int(m.group("line")), m.group("message"))
-            seen.setdefault(key, CompileError(file=key[0], line=key[1], message=key[2]))
-    return list(seen.values())
+        if m := _JAVAC_ERROR_RE.match(line):
+            errors.append(CompileError(m["file"], int(m["line"]), m["message"]))
+        elif errors and (m := _SYMBOL_RE.match(line)):
+            if "(symbol: " not in errors[-1].message:
+                errors[-1].message += f" (symbol: {m[1]})"
+    # Gradle prints a failed task's errors twice: live, and in its summary.
+    return list({(e.file, e.line, e.message): e for e in errors}.values())
+
+
+def _built_jar(project_dir: Path) -> Path | None:
+    jars = [p for p in (project_dir / "build" / "libs").glob("*.jar") if "-sources" not in p.name]
+    return max(jars, key=lambda p: p.stat().st_mtime, default=None)
 
 
 def compile_project(
     project_dir: Path,
-    task: str = "compileJava",
-    jdk_major_version: int = 21,
+    java_version: int = 8,
     jdk_dir: Path = tools.DEFAULT_JDK_DIR,
-    timeout: int | None = 600,
+    timeout: int = 1800,
 ) -> BuildReport:
-    """Runs `<task>` (default compileJava — cheaper than a full `build`,
-    and it's the compile errors we actually want to see) against a project
-    scaffolded by scaffold.py, using a local portable JDK (Loom needs a
-    newer JVM to run Gradle than the mods it builds typically target — see
-    module docstring)."""
-    java_exe = tools.find_local_jdk_java(jdk_major_version, jdk_dir)
+    """Runs a full Gradle `build` of a project made by scaffold.py. On success
+    the report carries the finished mod jar."""
+    needed = max(MIN_GRADLE_JAVA, java_version)
+    java_exe = tools.find_java(needed, jdk_dir)
     if java_exe is None:
         raise BuildToolingUnavailable(
-            f"No local Java {jdk_major_version}+ runtime found under {jdk_dir}. "
-            "See README for JDK setup."
+            f"No Java {needed}+ found (looked in {jdk_dir}, JAVA_HOME and PATH). "
+            "See the README for JDK setup."
         )
-
+    java_exe = java_exe.resolve()
     project_dir = Path(project_dir).resolve()
-    wrapper_jar = project_dir / "gradle" / "wrapper" / "gradle-wrapper.jar"
     cmd = [
-        str(java_exe.resolve()),
+        str(java_exe),
+        # A user's own gradle.properties may name another JDK; this wins.
+        f"-Dorg.gradle.java.home={java_exe.parent.parent}",
         "-cp",
-        str(wrapper_jar),
+        str(project_dir / "gradle" / "wrapper" / "gradle-wrapper.jar"),
         "org.gradle.wrapper.GradleWrapperMain",
-        task,
+        "build",
         "--console=plain",
     ]
-    result = subprocess.run(
-        cmd,
-        cwd=project_dir,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+    try:
+        result = subprocess.run(
+            cmd,
+            cwd=project_dir,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise BuildToolingUnavailable(f"Gradle did not finish within {timeout} seconds") from e
+
     output = result.stdout + result.stderr
     errors = _parse_javac_errors(output)
-    succeeded = result.returncode == 0 and not errors
-    return BuildReport(succeeded=succeeded, raw_output=output, errors=errors)
+    for error in errors:
+        path = Path(error.file)
+        if path.is_relative_to(project_dir):
+            error.file = path.relative_to(project_dir).as_posix()
+    succeeded = result.returncode == 0
+    jar = _built_jar(project_dir) if succeeded else None
+    return BuildReport(succeeded=succeeded, raw_output=output, errors=errors, jar=jar)

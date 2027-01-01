@@ -1,34 +1,25 @@
-"""Orchestrates the external tools (mergetool, installertools, FART,
-tiny-remapper) that bridge a mod jar's real, distributed bytecode symbols to
-human-readable names — for both Fabric (Intermediary/Yarn) and Forge
-(SRG/Mojang-official).
+"""Orchestrates the external tools (mergetool, tiny-remapper) that turn a
+Fabric mod jar's distributed Intermediary names into human-readable ones.
 
-This is the code form of a pipeline validated by hand against a real mod
-(AppleSkin) across both loaders. See the Fabric section for the primary,
-more thoroughly exercised path (prioritized per project direction), and the
-Forge section below it for the SRG-bridging equivalent.
-
-Known limitation, found during that validation and worth restating here
-rather than only in a docstring nobody reads: mods using Mixin (common,
-especially on Fabric) declare @Shadow members whose *names* are the
-target-resolution mechanism, backed by a separate "refmap" JSON. A generic
-bytecode remapper correctly does not rename these — which means a Mixin
-mod's remap output will have a small number of intermediary/SRG-looking
-names left over by design, not by bug. `RemapReport` surfaces this via
-`unresolved_symbols` so callers can see it rather than assume 100% or treat
-it as failure.
+Mods using Mixin declare @Shadow members and string selectors that a bytecode
+remapper leaves alone. Those are finished on the decompiled source afterwards,
+see mixins.py.
 """
 
 from __future__ import annotations
 
+import os
+import re
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from modporter import fabric_mappings, mappings, tools
+from modporter import ModPorterError, fabric_mappings, mappings, tools
 from modporter.classfile import JarSymbolSummary, summarize_jar_symbols
+from modporter.net import write_atomic
 
 
-class RemapError(Exception):
+class RemapError(ModPorterError):
     """Raised when an external tool invocation fails. Carries its stderr so
     the caller isn't left guessing why."""
 
@@ -60,7 +51,7 @@ class RemapReport:
 
 
 def _run(tool_name: str, args: list[str], tools_dir: Path, step_description: str):
-    result = tools.run_tool(tool_name, args, tools_dir=tools_dir, check=False)
+    result = tools.run_tool(tool_name, args, tools_dir=tools_dir)
     if result.returncode != 0:
         raise RemapError(
             f"{step_description} failed (tool={tool_name}, exit={result.returncode}):\n"
@@ -69,26 +60,51 @@ def _run(tool_name: str, args: list[str], tools_dir: Path, step_description: str
     return result
 
 
+def _cached(dest: Path, produce) -> Path:
+    """Runs produce(tmp_path) unless dest exists. The tool writes to a
+    temporary name, so a killed run never leaves a broken jar as a cache hit."""
+    if not dest.exists():
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dest.with_name(f"{dest.stem}.{os.getpid()}.tmp.jar")
+        try:
+            produce(tmp)
+            os.replace(tmp, dest)
+        finally:
+            tmp.unlink(missing_ok=True)
+    return dest
+
+
+def _unbundled_server_jar(version_id: str, cache_dir: Path) -> Path:
+    """Since 1.18 the server download is a launcher with the real server jar
+    inside, under META-INF/versions/."""
+    server = mappings.fetch_vanilla_jar(version_id, "server", cache_dir)
+    with zipfile.ZipFile(server) as zf:
+        inner = [n for n in zf.namelist() if re.fullmatch(r"META-INF/versions/.+\.jar", n)]
+        if not inner:
+            return server
+        dest = cache_dir / "vanilla" / f"{version_id}-server-unbundled.jar"
+        if not dest.exists():
+            write_atomic(dest, zf.read(inner[0]))
+        return dest
+
+
 def build_joined_vanilla_jar(
     version_id: str, cache_dir: Path = mappings.DEFAULT_CACHE_DIR, tools_dir: Path = tools.DEFAULT_TOOLS_DIR
 ) -> Path:
     """Downloads vanilla client+server jars and merges them via Forge's
     mergetool into the "joined" jar both loaders' mapping data is keyed
     against. Cached — this and its inputs total ~90MB, not worth repeating."""
-    dest = cache_dir / "vanilla" / f"{version_id}-joined.jar"
-    if dest.exists():
-        return dest
+    def merge(out: Path) -> None:
+        client = mappings.fetch_vanilla_jar(version_id, "client", cache_dir)
+        server = _unbundled_server_jar(version_id, cache_dir)
+        _run(
+            "mergetool",
+            ["--merge", "--client", str(client), "--server", str(server), "--output", str(out), "--ann", "API"],
+            tools_dir,
+            f"merging client+server jars for {version_id}",
+        )
 
-    client = mappings.fetch_vanilla_jar(version_id, "client", cache_dir)
-    server = mappings.fetch_vanilla_jar(version_id, "server", cache_dir)
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    _run(
-        "mergetool",
-        ["--merge", "--client", str(client), "--server", str(server), "--output", str(dest), "--ann", "API"],
-        tools_dir,
-        f"merging client+server jars for {version_id}",
-    )
-    return dest
+    return _cached(cache_dir / "vanilla" / f"{version_id}-joined.jar", merge)
 
 
 # --- Fabric pipeline ---------------------------------------------------------
@@ -101,71 +117,40 @@ def build_intermediary_vanilla_jar(
     as the classpath/library reference when remapping a Fabric mod jar (mod
     bytecode references classes by intermediary name; tiny-remapper needs
     inheritance info in that same namespace to resolve overrides/hierarchy)."""
-    dest = cache_dir / "fabric" / "vanilla" / f"{version_id}-intermediary.jar"
-    if dest.exists():
-        return dest
+    def remap(out: Path) -> None:
+        joined = build_joined_vanilla_jar(version_id, cache_dir, tools_dir)
+        fabric_mappings.fetch_intermediary_tiny(version_id, cache_dir)
+        intermediary_tiny = cache_dir / "fabric" / "tiny" / f"intermediary-{version_id}.tiny"
+        _run(
+            "tiny-remapper",
+            [str(joined), str(out), str(intermediary_tiny), "official", "intermediary"],
+            tools_dir,
+            f"remapping vanilla jar to intermediary for {version_id}",
+        )
 
-    joined = build_joined_vanilla_jar(version_id, cache_dir, tools_dir)
-    # Ensures the intermediary tiny file is fetched+cached; path is
-    # deterministic from fabric_mappings' own caching convention.
-    fabric_mappings.fetch_intermediary_tiny(version_id, cache_dir)
-    intermediary_tiny = cache_dir / "fabric" / "tiny" / f"intermediary-{version_id}.tiny"
-
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    _run(
-        "tiny-remapper",
-        [str(joined), str(dest), str(intermediary_tiny), "official", "intermediary"],
-        tools_dir,
-        f"remapping vanilla jar to intermediary for {version_id}",
-    )
-    return dest
+    return _cached(cache_dir / "fabric" / "vanilla" / f"{version_id}-intermediary.jar", remap)
 
 
-def remap_fabric_mod_to_named(
-    mod_jar_path: Path,
-    version_id: str,
+def target_minecraft_jar(
+    target_version_id: str,
     cache_dir: Path = mappings.DEFAULT_CACHE_DIR,
     tools_dir: Path = tools.DEFAULT_TOOLS_DIR,
-    output_path: Path | None = None,
-) -> RemapReport:
-    """Remaps a Fabric mod jar from Intermediary names to Yarn's
-    human-readable names *for the given MC version's Yarn mapping*. Returns
-    a report with before/after symbol summaries rather than just the output
-    path, so callers can see how completely it resolved instead of assuming.
+) -> Path:
+    """The target's Minecraft jar with readable names, as decompiler context."""
+    if mappings.is_unobfuscated(target_version_id):
+        return mappings.fetch_vanilla_jar(target_version_id, "client", cache_dir)
+    tiny = fabric_mappings.named_tiny_path(target_version_id, cache_dir)
 
-    Important: version_id controls which mapping gets applied, not which
-    version the mod jar was originally built for — and those can usefully
-    differ. See port_fabric_mod_source() below for why passing the *target*
-    porting version here (not the mod's original version) is usually the
-    better default when porting, not just inspecting.
-    """
-    mod_jar_path = Path(mod_jar_path)
-    before = summarize_jar_symbols(mod_jar_path)
+    def remap(out: Path) -> None:
+        intermediary = build_intermediary_vanilla_jar(target_version_id, cache_dir, tools_dir)
+        _run(
+            "tiny-remapper",
+            [str(intermediary), str(out), str(tiny), "intermediary", "named"],
+            tools_dir,
+            f"naming vanilla jar for {target_version_id}",
+        )
 
-    vanilla_intermediary = build_intermediary_vanilla_jar(version_id, cache_dir, tools_dir)
-    fabric_mappings.fetch_yarn_tiny(version_id, cache_dir)
-    build = fabric_mappings.latest_yarn_build(version_id, cache_dir)
-    yarn_tiny = cache_dir / "fabric" / "tiny" / f"yarn-{build['version']}.tiny"
-
-    if output_path is None:
-        output_path = mod_jar_path.parent / f"{mod_jar_path.stem}-named.jar"
-
-    _run(
-        "tiny-remapper",
-        [
-            str(mod_jar_path),
-            str(output_path),
-            str(yarn_tiny),
-            "intermediary",
-            "named",
-            str(vanilla_intermediary),
-        ],
-        tools_dir,
-        f"remapping {mod_jar_path.name} to named for {version_id}",
-    )
-
-    after = summarize_jar_symbols(output_path)
-    return RemapReport(output_jar=output_path, before=before, after=after)
+    return _cached(cache_dir / "fabric" / "vanilla" / f"{tiny.stem}-named.jar", remap)
 
 
 def port_fabric_mod_source(
@@ -175,32 +160,36 @@ def port_fabric_mod_source(
     tools_dir: Path = tools.DEFAULT_TOOLS_DIR,
     output_path: Path | None = None,
 ) -> RemapReport:
-    """The recommended entrypoint for porting (as opposed to just wanting to
-    read a mod's own source): remaps mod_jar_path straight to
-    target_version_id's Yarn names, skipping the mod's original version
-    entirely.
+    """Renames a Fabric mod jar's Intermediary symbols straight to the
+    *target* version's readable names, skipping the mod's original version.
 
-    Why this beats "decompile with the mod's own version's names, then
-    string-rewrite renamed symbols": Fabric's Intermediary IDs are
-    *designed* to stay identical across versions for members that persist
-    unchanged (validated during development — e.g. `method_7589` stayed
-    `method_7589` from 1.15.2 through 1.16.5). A mod's compiled bytecode
-    already carries those stable IDs. So remapping directly against the
-    target version's Yarn mapping resolves any plain rename (Yarn changing
-    what it calls something, e.g. a package move) for free — no rule needed,
-    because it was never really a "breaking change" in the mod's own logic,
-    just a naming update the mapping data already knows about.
-
-    What it does *not* do for free: anything that's an actual API/behavior
-    change (a method's signature changing, a type being swapped out, a
-    member being removed) still shows up as a real compile error — which is
-    correct, that's real work someone (or the rule-set, eventually) has to
-    do. Validated end to end on AppleSkin 1.15.2->1.16.5: dropped a whole
-    class of "cannot find symbol" errors (e.g. PacketByteBuf's package
-    move) versus remapping to the source version's names first, while
-    leaving the genuine breaking changes (blit/fill needing a MatrixStack
-    argument now) as real, correctly-surfaced errors.
+    Intermediary IDs are designed to stay identical across versions for
+    members that persist (`method_7589` is `method_7589` from 1.15.2 through
+    1.16.5), so any plain rename between the two versions resolves for free.
+    What it does not hide is a real API change: a removed member or a changed
+    signature still shows up as a compile error, which is correct.
     """
-    return remap_fabric_mod_to_named(
-        mod_jar_path, target_version_id, cache_dir, tools_dir, output_path
+    mod_jar_path = Path(mod_jar_path)
+    before = summarize_jar_symbols(mod_jar_path)
+    # A mod built for 26.1+ already uses Mojang's names.
+    if before.minecraft_class_refs and not before.looks_like_fabric_intermediary:
+        if not mappings.is_unobfuscated(target_version_id):
+            raise RemapError(
+                f"{mod_jar_path.name} is built for Minecraft 26.1 or newer. Porting it back "
+                f"to {target_version_id} is not supported: older versions use different names."
+            )
+        return RemapReport(output_jar=mod_jar_path, before=before, after=before)
+
+    version_id = fabric_mappings.mapping_version(target_version_id)
+    vanilla_intermediary = build_intermediary_vanilla_jar(version_id, cache_dir, tools_dir)
+    tiny = fabric_mappings.named_tiny_path(target_version_id, cache_dir)
+    if output_path is None:
+        output_path = mod_jar_path.parent / f"{mod_jar_path.stem}-named.jar"
+
+    _run(
+        "tiny-remapper",
+        [str(mod_jar_path), str(output_path), str(tiny), "intermediary", "named", str(vanilla_intermediary)],
+        tools_dir,
+        f"remapping {mod_jar_path.name} for {target_version_id}",
     )
+    return RemapReport(output_jar=output_path, before=before, after=summarize_jar_symbols(output_path))

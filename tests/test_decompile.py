@@ -10,8 +10,9 @@ from modporter.decompile import DecompileError, DecompilerUnavailable, decompile
 _EXE_NAME = "java.exe" if os.name == "nt" else "java"
 
 
-def test_raises_decompiler_unavailable_without_matching_jdk(tmp_path):
+def test_raises_decompiler_unavailable_without_matching_jdk(tmp_path, monkeypatch):
     empty_jdk_dir = tmp_path / "no-jdk-here"
+    monkeypatch.setattr("modporter.tools.find_java", lambda *a: None)
     with pytest.raises(DecompilerUnavailable, match="Java 17"):
         decompile_jar(Path("whatever.jar"), tmp_path / "out", jdk_dir=empty_jdk_dir)
 

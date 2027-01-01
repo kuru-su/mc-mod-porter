@@ -2,9 +2,12 @@ import pytest
 
 from modporter.fabric_mappings import (
     AccessWidenerFormatError,
+    NameTranslator,
+    join_mojang_names,
     parse_tiny_v2,
     remap_access_widener,
 )
+from modporter.mappings import parse_official_mappings
 
 # A trimmed-down but structurally faithful sample of real Tiny v2 output
 # (modeled directly on Yarn's actual mappings/mappings.tiny for 1.15.2),
@@ -22,171 +25,113 @@ c\tnet/minecraft/class_1657$1\tnet/minecraft/entity/player/PlayerEntity$1
 """
 
 
-def test_parses_header_namespaces():
+def test_parses_classes_methods_and_fields():
     result = parse_tiny_v2(SAMPLE_TINY_V2)
     assert result.namespaces == ["intermediary", "named"]
+    assert [c["named"].split("/")[-1] for c in result.classes] == [
+        "PlayerEntity",
+        "FoodStats",
+        "PlayerEntity$1",
+    ]
+    method = result.methods[1]
+    assert method.names["named"] == "getSaturationLevel"
+    assert method.descriptor == "()F"
+    assert method.owner_names["intermediary"] == "net/minecraft/class_1657"
+    assert [f.names["named"] for f in result.fields] == ["exhaustion"]
 
 
-def test_parses_classes():
-    result = parse_tiny_v2(SAMPLE_TINY_V2)
-    assert len(result.classes) == 3
-    player = result.class_index("intermediary")["net/minecraft/class_1657"]
-    assert player["named"] == "net/minecraft/entity/player/PlayerEntity"
-
-
-def test_parses_inner_class():
-    result = parse_tiny_v2(SAMPLE_TINY_V2)
-    inner = result.class_index("intermediary")["net/minecraft/class_1657$1"]
-    assert inner["named"] == "net/minecraft/entity/player/PlayerEntity$1"
-
-
-def test_parses_methods_with_correct_owner():
-    result = parse_tiny_v2(SAMPLE_TINY_V2)
-    matches = result.find_method("intermediary", "method_7589")
-    assert len(matches) == 1
-    m = matches[0]
-    assert m.names["named"] == "getSaturationLevel"
-    assert m.descriptor == "()F"
-    assert m.owner_names["intermediary"] == "net/minecraft/class_1657"
-
-
-def test_methods_from_different_classes_not_confused():
-    result = parse_tiny_v2(SAMPLE_TINY_V2)
-    food_level = result.find_method("intermediary", "method_7586")[0]
-    assert food_level.owner_names["intermediary"] == "net/minecraft/class_1702"
-    assert food_level.names["named"] == "getFoodLevel"
-
-
-def test_parses_fields():
-    result = parse_tiny_v2(SAMPLE_TINY_V2)
-    assert len(result.fields) == 1
-    f = result.fields[0]
-    assert f.names["intermediary"] == "field_7752"
-    assert f.names["named"] == "exhaustion"
-    assert f.descriptor == "F"
-
-
-def test_param_lines_do_not_break_parsing():
-    # The `p` line under getSaturationLevel should be skipped, not mistaken
-    # for a new method/field/class.
-    result = parse_tiny_v2(SAMPLE_TINY_V2)
-    assert len(result.methods) == 3
-
-
-def test_rejects_non_tiny_v2_input():
+def test_rejects_non_tiny_text():
     with pytest.raises(ValueError):
-        parse_tiny_v2("not a tiny file\njust some text\n")
+        parse_tiny_v2("not a mapping")
 
 
-def test_rejects_tiny_v1():
-    # Tiny v1 has a different, incompatible header ("v1" not "tiny\t2\t...")
-    with pytest.raises(ValueError):
-        parse_tiny_v2("v1\tintermediary\tnamed\n")
+@pytest.fixture
+def translator():
+    return NameTranslator(parse_tiny_v2(SAMPLE_TINY_V2))
 
 
-def test_empty_input():
-    with pytest.raises(ValueError):
-        parse_tiny_v2("")
-
-
-def test_three_namespace_file():
-    # Files like Fabric's Intermediary mapping have official/intermediary
-    # columns; some Yarn distributions carry a 3rd (e.g. official too).
-    three_ns = (
-        "tiny\t2\t0\tofficial\tintermediary\tnamed\n"
-        "c\ta\tnet/minecraft/class_1657\tnet/minecraft/entity/player/PlayerEntity\n"
-        "\tf\tF\ta\tfield_7752\texhaustion\n"
+def test_translates_classes_and_members_in_both_separators(translator):
+    text = "Lnet/minecraft/class_1657;method_7589()F net.minecraft.class_1702 field_7752"
+    assert translator.translate(text) == (
+        "Lnet/minecraft/entity/player/PlayerEntity;getSaturationLevel()F "
+        "net.minecraft.util.FoodStats exhaustion"
     )
-    result = parse_tiny_v2(three_ns)
-    assert result.namespaces == ["official", "intermediary", "named"]
-    cls = result.classes[0]
-    assert cls == {
-        "official": "a",
-        "intermediary": "net/minecraft/class_1657",
-        "named": "net/minecraft/entity/player/PlayerEntity",
-    }
-    f = result.fields[0]
-    assert f.names["official"] == "a"
-    assert f.names["named"] == "exhaustion"
 
 
-# --- remap_access_widener ---------------------------------------------------
+def test_unknown_nested_class_keeps_its_suffix(translator):
+    assert translator.translate("net/minecraft/class_1702$Inner") == (
+        "net/minecraft/util/FoodStats$Inner"
+    )
 
-SAMPLE_ACCESS_WIDENER = """\
-accessWidener\tv1\tintermediary
-accessible\tclass\tnet/minecraft/class_1657
-accessible\tmethod\tnet/minecraft/class_1657\tmethod_7589\t()F
-accessible\tfield\tnet/minecraft/class_1657\tfield_7752\tF
+
+def test_does_not_translate_part_of_a_longer_name(translator):
+    assert translator.translate("my_method_7589 method_75891") == "my_method_7589 method_75891"
+
+
+def test_missing_skips_members_that_exist_but_have_no_readable_name():
+    existing = parse_tiny_v2(
+        "tiny\t2\t0\tofficial\tintermediary\nc\ta\tnet/minecraft/class_1\n\tm\t()V\tb\tmethod_5\n"
+    )
+    translator = NameTranslator(parse_tiny_v2(SAMPLE_TINY_V2), existing)
+    assert translator.missing("method_5 method_6 method_6") == ["method_6"]
+
+
+# --- Mojang names for 26.1+ -------------------------------------------------
+
+INTERMEDIARY = """tiny\t2\t0\tofficial\tintermediary
+c\ta\tnet/minecraft/class_1
+\tm\t(La;I[J)Lb;\tc\tmethod_1
+\tm\t(I)V\tc\tmethod_2
+\tf\tLb;\td\tfield_1
+\tm\t()V\tlost\tmethod_3
+c\tb\tnet/minecraft/class_2
+"""
+PROGUARD = """# comment
+net.minecraft.Foo -> a:
+    net.minecraft.Bar value -> d
+    1:2:net.minecraft.Bar make(net.minecraft.Foo,int,long[]) -> c
+    3:4:void set(int) -> c
+net.minecraft.Bar -> b:
 """
 
 
-def test_remap_access_widener_translates_header_namespace():
-    result = remap_access_widener(SAMPLE_ACCESS_WIDENER, parse_tiny_v2(SAMPLE_TINY_V2))
-    assert result.splitlines()[0] == "accessWidener\tv1\tnamed"
+def test_join_mojang_names_tells_overloads_apart():
+    text = join_mojang_names(
+        parse_tiny_v2(INTERMEDIARY), [parse_official_mappings(PROGUARD, "x", "client")]
+    )
+    joined = parse_tiny_v2(text)
+    assert [c["named"] for c in joined.classes] == ["net/minecraft/Foo", "net/minecraft/Bar"]
+    assert {m.names["intermediary"]: m.names["named"] for m in joined.methods} == {
+        "method_1": "make",
+        "method_2": "set",
+        "method_3": "method_3",  # no Mojang name: stays recognisable
+    }
+    assert joined.methods[0].descriptor == (
+        "(Lnet/minecraft/class_1;I[J)Lnet/minecraft/class_2;"
+    )
+    assert joined.fields[0].names["named"] == "value"
 
 
-def test_remap_access_widener_translates_class_entry():
-    result = remap_access_widener(SAMPLE_ACCESS_WIDENER, parse_tiny_v2(SAMPLE_TINY_V2))
-    assert "accessible\tclass\tnet/minecraft/entity/player/PlayerEntity" in result.splitlines()
+# --- access wideners --------------------------------------------------------
 
 
-def test_remap_access_widener_translates_method_entry_and_descriptor():
-    result = remap_access_widener(SAMPLE_ACCESS_WIDENER, parse_tiny_v2(SAMPLE_TINY_V2))
-    lines = result.splitlines()
-    method_line = next(l for l in lines if l.startswith("accessible\tmethod"))
-    assert method_line == (
-        "accessible\tmethod\tnet/minecraft/entity/player/PlayerEntity\tgetSaturationLevel\t()F"
+def test_access_widener_is_translated(translator):
+    text = (
+        "accessWidener v2 intermediary\n"
+        "# comment\n"
+        "accessible\tmethod\tnet/minecraft/class_1657\tmethod_7344\t()Lnet/minecraft/class_1702;\n"
+    )
+    assert remap_access_widener(text, translator, "named") == (
+        "accessWidener\tv2\tnamed\n"
+        "# comment\n"
+        "accessible\tmethod\tnet/minecraft/entity/player/PlayerEntity\tgetFoodStats"
+        "\t()Lnet/minecraft/util/FoodStats;\n"
+    )
+    assert remap_access_widener(text, translator, "official").startswith(
+        "accessWidener\tv2\tofficial\n"
     )
 
 
-def test_remap_access_widener_translates_field_entry():
-    result = remap_access_widener(SAMPLE_ACCESS_WIDENER, parse_tiny_v2(SAMPLE_TINY_V2))
-    lines = result.splitlines()
-    field_line = next(l for l in lines if l.startswith("accessible\tfield"))
-    assert field_line == "accessible\tfield\tnet/minecraft/entity/player/PlayerEntity\texhaustion\tF"
-
-
-def test_remap_access_widener_translates_descriptor_class_refs():
-    aw = (
-        "accessWidener\tv1\tintermediary\n"
-        "accessible\tmethod\tnet/minecraft/class_1702\tmethod_7586\t()Lnet/minecraft/class_1657;\n"
-    )
-    result = remap_access_widener(aw, parse_tiny_v2(SAMPLE_TINY_V2))
-    assert "()Lnet/minecraft/entity/player/PlayerEntity;" in result
-
-
-def test_remap_access_widener_leaves_unresolvable_symbol_unchanged():
-    # A symbol not present in the target mapping (genuinely removed/renamed,
-    # not just a stable rename) should pass through as-is rather than be
-    # dropped — it'll surface as a real compile error downstream instead of
-    # silently vanishing.
-    aw = "accessWidener\tv1\tintermediary\naccessible\tclass\tnet/minecraft/class_99999\n"
-    result = remap_access_widener(aw, parse_tiny_v2(SAMPLE_TINY_V2))
-    assert "net/minecraft/class_99999" in result
-
-
-def test_remap_access_widener_preserves_comments_and_blank_lines():
-    aw = (
-        "accessWidener\tv1\tintermediary\n"
-        "# a comment\n"
-        "\n"
-        "accessible\tclass\tnet/minecraft/class_1657\n"
-    )
-    result = remap_access_widener(aw, parse_tiny_v2(SAMPLE_TINY_V2))
-    assert "# a comment" in result.splitlines()
-
-
-def test_remap_access_widener_rejects_missing_header():
+def test_access_widener_without_header_is_rejected(translator):
     with pytest.raises(AccessWidenerFormatError):
-        remap_access_widener("not a real file\n", parse_tiny_v2(SAMPLE_TINY_V2))
-
-
-def test_remap_access_widener_rejects_empty_input():
-    with pytest.raises(AccessWidenerFormatError):
-        remap_access_widener("", parse_tiny_v2(SAMPLE_TINY_V2))
-
-
-def test_remap_access_widener_noop_when_already_target_namespace():
-    aw = "accessWidener\tv1\tnamed\naccessible\tclass\tnet/minecraft/entity/player/PlayerEntity\n"
-    result = remap_access_widener(aw, parse_tiny_v2(SAMPLE_TINY_V2))
-    assert result == aw
+        remap_access_widener("accessible class net/minecraft/class_1", translator, "named")

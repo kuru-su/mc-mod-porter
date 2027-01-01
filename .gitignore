@@ -1,11 +1,16 @@
 __pycache__/
-*.pyc
-.venv/
-tools/*.jar
-cache/*
-!cache/.gitkeep
-work/*
-!work/.gitkeep
-jdk/
 *.egg-info/
 .pytest_cache/
+.venv/
+/build/
+/dist/
+
+# Downloads and scratch space. Mod jars and Minecraft files must never be committed.
+/cache/
+/tools/
+/jdk/
+/work/
+*-port/
+*.jar
+/tests/sample-mod/.gradle/
+/tests/sample-mod/build/

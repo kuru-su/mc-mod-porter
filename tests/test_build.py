@@ -33,7 +33,8 @@ def test_parse_javac_errors_extracts_file_line_message():
     errors = _parse_javac_errors(SAMPLE_JAVAC_OUTPUT)
     assert len(errors) == 2
     assert errors[0] == CompileError(
-        file="C:\\project\\src\\main\\java\\a\\Foo.java", line=12, message="cannot find symbol"
+        file="C:\\project\\src\\main\\java\\a\\Foo.java", line=12,
+        message="cannot find symbol (symbol: class PacketByteBuf)",
     )
     assert errors[1].file.endswith("Bar.java")
     assert errors[1].line == 76
@@ -69,11 +70,12 @@ def test_build_report_summary_line_failure():
         raw_output="",
         errors=[CompileError("a.java", 1, "x"), CompileError("b.java", 2, "y")],
     )
-    assert report.summary_line() == "BUILD FAILED — 2 compile error(s)"
+    assert report.summary_line() == "BUILD FAILED: 2 compile error(s)"
 
 
-def test_compile_project_raises_when_no_jdk_found(tmp_path):
-    with pytest.raises(BuildToolingUnavailable, match="Java 21"):
+def test_compile_project_raises_when_no_jdk_found(tmp_path, monkeypatch):
+    monkeypatch.setattr("modporter.tools.find_java", lambda *a: None)
+    with pytest.raises(BuildToolingUnavailable, match="Java 25"):
         compile_project(tmp_path, jdk_dir=tmp_path / "no-jdk-here")
 
 
@@ -84,7 +86,7 @@ def test_compile_project_uses_absolute_paths_regardless_of_input(tmp_path, monke
     # directory and silently failed with ClassNotFoundException instead of
     # running the build at all.
     exe_name = "java.exe" if os.name == "nt" else "java"
-    fake_java = tmp_path / "jdk-21.0.1+1" / "bin" / exe_name
+    fake_java = tmp_path / "jdk-25.0.1+1" / "bin" / exe_name
     fake_java.parent.mkdir(parents=True)
     fake_java.write_text("stand-in")
 
@@ -106,9 +108,16 @@ def test_compile_project_uses_absolute_paths_regardless_of_input(tmp_path, monke
     assert Path(call_kwargs["cwd"]).is_absolute()
 
 
+def test_gradle_failure_shows_the_reason_not_the_whole_log():
+    log = "lots\n* What went wrong:\nCould not resolve x.\n> offline\n\n* Try:\n> Run with --info\n"
+    report = BuildReport(succeeded=False, raw_output=log)
+    assert report.gradle_failure == "Could not resolve x.\n> offline"
+    assert "before compiling" in report.summary_line()
+
+
 def test_compile_project_reports_success(tmp_path):
     exe_name = "java.exe" if os.name == "nt" else "java"
-    fake_java = tmp_path / "jdk-21.0.1+1" / "bin" / exe_name
+    fake_java = tmp_path / "jdk-25.0.1+1" / "bin" / exe_name
     fake_java.parent.mkdir(parents=True)
     fake_java.write_text("stand-in")
     project_dir = tmp_path / "myproject"
@@ -116,8 +125,13 @@ def test_compile_project_reports_success(tmp_path):
     (project_dir / "gradle" / "wrapper" / "gradle-wrapper.jar").write_text("stand-in")
 
     fake_result = subprocess.CompletedProcess(args=[], returncode=0, stdout="BUILD SUCCESSFUL", stderr="")
+    libs = project_dir / "build" / "libs"
+    libs.mkdir(parents=True)
+    (libs / "mymod-1.0.jar").write_text("jar")
+    (libs / "mymod-1.0-sources.jar").write_text("sources")
     with patch("subprocess.run", return_value=fake_result):
         report = compile_project(project_dir, jdk_dir=tmp_path)
 
     assert report.succeeded
     assert report.errors == []
+    assert report.jar.name == "mymod-1.0.jar"

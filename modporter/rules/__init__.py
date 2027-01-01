@@ -24,9 +24,11 @@ from dataclasses import dataclass
 class Rule:
     id: str
     description: str
-    # Only consider applying this rule to a file if this pattern matches
+    # First release with the change: a port to anything older must not get it.
+    min_target: tuple[int, ...]
+    # Only consider applying this rule to a file if all of these match
     # somewhere in it — keeps rules scoped rather than global.
-    file_must_contain: re.Pattern
+    file_must_contain: tuple[re.Pattern, ...]
     # (pattern, replacement) pairs applied in order via re.sub, only to
     # files that passed file_must_contain.
     substitutions: tuple[tuple[re.Pattern, str], ...]
@@ -43,7 +45,12 @@ RULES: list[Rule] = [
             "org.apache.commons.lang3.tuple.Pair to com.mojang.datafixers.util.Pair "
             "around the 1.16 Fabric API update."
         ),
-        file_must_contain=re.compile(r"org\.apache\.commons\.lang3\.tuple\.Pair"),
+        min_target=(1, 16),
+        # getStatusEffects too: a mod may use commons-lang3's Pair for itself.
+        file_must_contain=(
+            re.compile(r"import org\.apache\.commons\.lang3\.tuple\.Pair;"),
+            re.compile(r"\.getStatusEffects\(\)"),
+        ),
         substitutions=(
             (
                 re.compile(r"import org\.apache\.commons\.lang3\.tuple\.Pair;"),
@@ -55,8 +62,8 @@ RULES: list[Rule] = [
         rationale=(
             "Verified against AppleSkin's real 1.16.5 source and by hitting the "
             "exact 'incompatible types' compile error during a real 1.15.2->1.16.5 "
-            "port. Scoped to files that still import the old commons-lang3 Pair, "
-            "so it won't touch unrelated Pair usages elsewhere."
+            "port. Scoped to files that import the old commons-lang3 Pair "
+            "and read a food's status effects, so unrelated Pair usages stay untouched."
         ),
     ),
 ]

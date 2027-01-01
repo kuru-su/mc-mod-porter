@@ -1,0 +1,23 @@
+// Small mod that uses everything a port has to translate: a named Mixin
+// selector with a refmap, @Shadow, @Accessor and an access widener.
+plugins {
+	id 'fabric-loom' version '1.20.2'
+}
+
+version = '1.0.0'
+group = 'com.example.porttest'
+base { archivesName = 'porttest' }
+
+loom {
+	accessWidenerPath = file('src/main/resources/porttest.accesswidener')
+	mixin.useLegacyMixinAp = true
+	mixin.defaultRefmapName = 'porttest.refmap.json'
+}
+
+dependencies {
+	minecraft 'com.mojang:minecraft:1.20.1'
+	mappings 'net.fabricmc:yarn:1.20.1+build.10:v2'
+	modImplementation 'net.fabricmc:fabric-loader:0.16.14'
+}
+
+tasks.withType(JavaCompile).configureEach { options.release = 17 }

@@ -2,17 +2,17 @@ import os
 
 import pytest
 
-from modporter.tools import TOOL_SPECS, ToolSpec, ensure_tool, find_local_jdk_java
+from modporter.tools import TOOL_SPECS, ToolSpec, ensure_tool, find_java
 
 
 def test_toolspec_url_construction():
-    spec = ToolSpec("https://example.com/maven", "net.example", "widget", "1.0", "all")
+    spec = ToolSpec("https://example.com/maven", "net.example", "widget", "1.0", "00", "all")
     assert spec.jar_filename == "widget-1.0-all.jar"
     assert spec.url == "https://example.com/maven/net/example/widget/1.0/widget-1.0-all.jar"
 
 
 def test_toolspec_no_classifier():
-    spec = ToolSpec("https://example.com/maven", "net.example", "widget", "1.0")
+    spec = ToolSpec("https://example.com/maven", "net.example", "widget", "1.0", "00")
     assert spec.jar_filename == "widget-1.0.jar"
 
 
@@ -27,6 +27,13 @@ def test_all_known_tools_have_valid_specs():
     for name, spec in TOOL_SPECS.items():
         assert spec.url.startswith("https://"), name
         assert spec.jar_filename.endswith(".jar"), name
+        assert len(spec.sha256) == 64, name
+
+
+@pytest.fixture(autouse=True)
+def no_system_java(monkeypatch):
+    monkeypatch.delenv("JAVA_HOME", raising=False)
+    monkeypatch.setattr("shutil.which", lambda name: None)
 
 
 def _touch_fake_java(jdk_dir, folder_name):
@@ -37,34 +44,31 @@ def _touch_fake_java(jdk_dir, folder_name):
     return exe
 
 
-def test_find_local_jdk_java_missing_dir_returns_none(tmp_path):
-    assert find_local_jdk_java(17, tmp_path / "does-not-exist") is None
+def test_find_java_missing_dir_returns_none(tmp_path):
+    assert find_java(17, tmp_path / "does-not-exist") is None
 
 
-def test_find_local_jdk_java_finds_matching_version(tmp_path):
-    expected = _touch_fake_java(tmp_path, "jdk-17.0.20+8")
-    assert find_local_jdk_java(17, tmp_path) == expected
-
-
-def test_find_local_jdk_java_ignores_wrong_version(tmp_path):
+def test_find_java_ignores_too_old(tmp_path):
     _touch_fake_java(tmp_path, "jdk-8.0.333")
-    assert find_local_jdk_java(17, tmp_path) is None
+    assert find_java(17, tmp_path) is None
 
 
-def test_find_local_jdk_java_does_not_confuse_17_and_170(tmp_path):
-    # A folder named "jdk-170.x" should not match a search for major
-    # version 17 — the prefix check must include the trailing dot.
-    _touch_fake_java(tmp_path, "jdk-170.0.1")
-    assert find_local_jdk_java(17, tmp_path) is None
+def test_find_java_picks_the_oldest_that_is_new_enough(tmp_path):
+    for folder in ("jdk-25.0.1", "jdk-11.0.2", "jdk-26.0.1"):
+        _touch_fake_java(tmp_path, folder)
+    assert find_java(17, tmp_path).parent.parent.name == "jdk-25.0.1"
 
 
-def test_find_local_jdk_java_picks_one_of_multiple_matches(tmp_path):
-    _touch_fake_java(tmp_path, "jdk-17.0.1+1")
-    expected = _touch_fake_java(tmp_path, "jdk-17.0.20+8")
-    # Sorted order means the higher patch version wins here; the important
-    # guarantee is just "returns *a* valid match, deterministically".
-    result = find_local_jdk_java(17, tmp_path)
-    assert result in (
-        tmp_path / "jdk-17.0.1+1" / "bin" / ("java.exe" if os.name == "nt" else "java"),
-        expected,
-    )
+def test_find_java_uses_java_home_and_its_release_file(tmp_path, monkeypatch):
+    exe = _touch_fake_java(tmp_path, "my-java")
+    (tmp_path / "my-java" / "release").write_text('JAVA_VERSION="21.0.1"\n')
+    monkeypatch.setenv("JAVA_HOME", str(tmp_path / "my-java"))
+    assert find_java(21, tmp_path / "none") == exe
+    assert find_java(25, tmp_path / "none") is None
+
+
+def test_release_file_of_java_8_is_not_version_1(tmp_path):
+    exe = _touch_fake_java(tmp_path, "old")
+    (tmp_path / "old" / "release").write_text('JAVA_VERSION="1.8.0_333"\n')
+    assert find_java(8, tmp_path) == exe
+    assert find_java(9, tmp_path) is None

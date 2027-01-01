@@ -59,7 +59,7 @@ import org.apache.commons.lang3.tuple.Pair;
 
 public class FoodHelper {
     public static boolean isRotten() {
-        for (Pair<Object, Float> effect : getEffects()) {
+        for (Pair<Object, Float> effect : food.getStatusEffects()) {
             if (effect.getLeft() != null && effect.getRight() > 0) {
                 return true;
             }
@@ -86,7 +86,7 @@ def test_apply_rules_rewrites_matching_file(tmp_path):
     f = tmp_path / "FoodHelper.java"
     f.write_text(SAMPLE_SOURCE_WITH_OLD_PAIR, encoding="utf-8")
 
-    report = apply_rules(tmp_path)
+    report = apply_rules(tmp_path, "1.16.5")
 
     new_text = f.read_text(encoding="utf-8")
     assert "import com.mojang.datafixers.util.Pair;" in new_text
@@ -101,7 +101,7 @@ def test_apply_rules_records_applied_change(tmp_path):
     f = tmp_path / "FoodHelper.java"
     f.write_text(SAMPLE_SOURCE_WITH_OLD_PAIR, encoding="utf-8")
 
-    report = apply_rules(tmp_path)
+    report = apply_rules(tmp_path, "1.16.5")
 
     assert len(report.applied) == 1
     assert report.applied[0].rule_id == "fabric-1.16-fooddata-pair-type"
@@ -113,7 +113,7 @@ def test_apply_rules_does_not_touch_unrelated_files(tmp_path):
     f = tmp_path / "Unrelated.java"
     f.write_text(SAMPLE_SOURCE_UNRELATED, encoding="utf-8")
 
-    report = apply_rules(tmp_path)
+    report = apply_rules(tmp_path, "1.16.5")
 
     assert f.read_text(encoding="utf-8") == SAMPLE_SOURCE_UNRELATED
     assert report.applied == []
@@ -129,7 +129,7 @@ def test_apply_rules_only_touches_matching_files_in_a_mixed_tree(tmp_path):
     unrelated.parent.mkdir(parents=True)
     unrelated.write_text(SAMPLE_SOURCE_UNRELATED, encoding="utf-8")
 
-    report = apply_rules(tmp_path)
+    report = apply_rules(tmp_path, "1.16.5")
 
     assert len(report.applied) == 1
     assert report.applied[0].file == matching
@@ -140,9 +140,9 @@ def test_apply_rules_is_idempotent(tmp_path):
     f = tmp_path / "FoodHelper.java"
     f.write_text(SAMPLE_SOURCE_WITH_OLD_PAIR, encoding="utf-8")
 
-    apply_rules(tmp_path)
+    apply_rules(tmp_path, "1.16.5")
     once = f.read_text(encoding="utf-8")
-    report2 = apply_rules(tmp_path)
+    report2 = apply_rules(tmp_path, "1.16.5")
     twice = f.read_text(encoding="utf-8")
 
     assert once == twice
@@ -155,6 +155,21 @@ def test_all_registered_rules_have_nonempty_rationale():
         assert rule.rationale.strip()
         assert rule.description.strip()
         assert rule.substitutions
+
+
+def test_rule_is_skipped_for_targets_before_the_change(tmp_path):
+    f = tmp_path / "FoodHelper.java"
+    f.write_text(SAMPLE_SOURCE_WITH_OLD_PAIR, encoding="utf-8")
+    assert apply_rules(tmp_path, "1.15.2").applied == []
+    assert f.read_text(encoding="utf-8") == SAMPLE_SOURCE_WITH_OLD_PAIR
+
+
+def test_a_mods_own_commons_pair_is_left_alone(tmp_path):
+    f = tmp_path / "Own.java"
+    source = "import org.apache.commons.lang3.tuple.Pair;\nclass Own { Object x(Pair p) { return p.getLeft(); } }\n"
+    f.write_text(source, encoding="utf-8")
+    assert apply_rules(tmp_path, "1.16.5").applied == []
+    assert f.read_text(encoding="utf-8") == source
 
 
 # --- fix_mixin_self_casts ---------------------------------------------------
@@ -210,3 +225,19 @@ def test_fix_mixin_self_casts_summary_line(tmp_path):
     report = fix_mixin_self_casts(tmp_path)
 
     assert "mixin-self-cast-decompiler-artifact x1" in report.summary_line()
+
+
+def test_fix_mixin_self_casts_generics_lists_and_own_type(tmp_path):
+    f = tmp_path / "ThingMixin.java"
+    f.write_text(
+        "@Mixin(value = {Thing.class, Other.class}, priority = 5)\n"
+        "class ThingMixin { Object a = (Thing<?>)this; Object b = (Other)this;"
+        " Object c = (ThingMixin)thing; Object d = (Foreign)this; }\n",
+        encoding="utf-8",
+    )
+    fix_mixin_self_casts(tmp_path)
+    text = f.read_text(encoding="utf-8")
+    assert "(Thing<?>)(Object)this" in text
+    assert "(Other)(Object)this" in text
+    assert "(ThingMixin)(Object)thing" in text
+    assert "(Foreign)this" in text

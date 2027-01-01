@@ -26,9 +26,11 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from modporter.mappings import version_key
 from modporter.rules import RULES, Rule
 
-_MIXIN_TARGET_RE = re.compile(r"@Mixin\(\s*([\w.]+)\.class\s*\)")
+_MIXIN_ANNOTATION_RE = re.compile(r"@Mixin\(([^)]*)\)")
+_CLASS_LITERAL_RE = re.compile(r"([\w.]+)\.class\b")
 
 
 @dataclass
@@ -51,19 +53,22 @@ class RewriteReport:
         return f"{len(self.applied)} change(s): " + ", ".join(parts)
 
 
-def apply_rules(source_dir: Path, rules: list[Rule] = RULES) -> RewriteReport:
+def apply_rules(
+    source_dir: Path, target_version_id: str, rules: list[Rule] = RULES
+) -> RewriteReport:
     """Walks source_dir's .java files and applies every matching rule.
     Modifies files in place — call this on a copy/scaffolded project, not
     your only copy of anything."""
     source_dir = Path(source_dir)
     report = RewriteReport()
+    rules = [r for r in rules if version_key(target_version_id) >= r.min_target]
 
     for java_file in source_dir.rglob("*.java"):
         text = java_file.read_text(encoding="utf-8")
         original_text = text
 
         for rule in rules:
-            if not rule.file_must_contain.search(text):
+            if not all(p.search(text) for p in rule.file_must_contain):
                 continue
             for pattern, replacement in rule.substitutions:
                 text = pattern.sub(replacement, text)
@@ -88,20 +93,32 @@ def fix_mixin_self_casts(source_dir: Path) -> RewriteReport:
         text = java_file.read_text(encoding="utf-8")
         original_text = text
 
-        for match in _MIXIN_TARGET_RE.finditer(original_text):
-            target_fqn = match.group(1)
-            simple_name = target_fqn.rsplit(".", 1)[-1]
+        targets = {
+            fqn.rsplit(".", 1)[-1]
+            for annotation in _MIXIN_ANNOTATION_RE.findall(original_text)
+            for fqn in _CLASS_LITERAL_RE.findall(annotation)
+        }
+        for simple_name in sorted(targets):
             # Only touch a *direct* cast of `this` — not `(Target)(Object)this`
             # (already fixed) and not casts of anything else, which could be
             # a genuine type error rather than this specific decompiler artifact.
-            pattern = re.compile(rf"\({re.escape(simple_name)}\)this\b")
-            new_text, count = pattern.subn(f"({simple_name})(Object)this", text)
+            pattern = re.compile(rf"(\({re.escape(simple_name)}(?:<[^()]*>)?\))this\b")
+            new_text, count = pattern.subn(r"\1(Object)this", text)
             if count:
                 text = new_text
                 for _ in range(count):
                     report.applied.append(
                         AppliedChange(rule_id="mixin-self-cast-decompiler-artifact", file=java_file)
                     )
+
+        # The mirror image: a target instance cast to the mixin's own type.
+        if targets:
+            text, count = re.subn(
+                rf"(\({re.escape(java_file.stem)}(?:<[^()]*>)?\))(?=\w)", r"\1(Object)", text
+            )
+            report.applied += [
+                AppliedChange(rule_id="mixin-self-cast-decompiler-artifact", file=java_file)
+            ] * count
 
         if text != original_text:
             java_file.write_text(text, encoding="utf-8")

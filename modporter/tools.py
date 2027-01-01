@@ -2,35 +2,27 @@
 instead of reimplementing what they do:
 
   - mergetool:       Forge's client+server vanilla jar merger
-  - installertools:  Forge's mapping chain/merge utility (SRG<->official)
-  - fart:            ForgeAutoRenamingTool, Forge's bytecode renamer
   - tiny-remapper:   Fabric's bytecode renamer
+  - vineflower:      decompiler
 
-Every entry here is a specific version we've validated end-to-end against a
-real mod jar (see project history / README) — bumping a version means
-re-validating, not just editing the dict.
-
-Downloads are cached under tools/ (gitignored) and verified against the
-maven host's published .sha1 sidecar when one exists. We run arbitrary
-downloaded code via `java -jar`, so integrity-checking it is not optional.
+We run this downloaded code via `java -jar`, so every version is pinned
+together with its sha256 (cross-checked against the maven host's published
+checksum). Bumping a version means updating both and re-validating a port.
 """
 
 from __future__ import annotations
 
-import hashlib
 import os
+import re
+import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from modporter.net import fetch_bytes_nocache, fetch_text_best_effort
+from modporter.net import HOME_DIR, fetch_bytes
 
-DEFAULT_TOOLS_DIR = Path(__file__).resolve().parent.parent / "tools"
-
-
-class ToolIntegrityError(Exception):
-    """Raised when a downloaded tool jar's sha1 doesn't match the maven
-    host's published checksum. Never run a jar that fails this check."""
+DEFAULT_TOOLS_DIR = HOME_DIR / "tools"
+DEFAULT_JDK_DIR = HOME_DIR / "jdk"
 
 
 @dataclass(frozen=True)
@@ -39,6 +31,7 @@ class ToolSpec:
     group: str
     artifact: str
     version: str
+    sha256: str
     classifier: str | None = None
 
     @property
@@ -52,81 +45,62 @@ class ToolSpec:
         return f"{self.base_url}/{group_path}/{self.artifact}/{self.version}/{self.jar_filename}"
 
 
-FORGE_MAVEN = "https://maven.minecraftforge.net"
-FABRIC_MAVEN = "https://maven.fabricmc.net"
-MAVEN_CENTRAL = "https://repo1.maven.org/maven2"
-
 TOOL_SPECS: dict[str, ToolSpec] = {
-    "mergetool": ToolSpec(FORGE_MAVEN, "net.minecraftforge", "mergetool", "1.2.3", "fatjar"),
-    "installertools": ToolSpec(
-        FORGE_MAVEN, "net.minecraftforge", "installertools", "1.4.5", "fatjar"
+    "mergetool": ToolSpec(
+        "https://maven.minecraftforge.net", "net.minecraftforge", "mergetool", "1.2.3",
+        "d1b376df7e1dbe2c19a8c8c1c38b7f9db3abc2054ec0d3b964b45e1cb6aa307f", "fatjar",
     ),
-    "fart": ToolSpec(
-        FORGE_MAVEN, "net.minecraftforge", "ForgeAutoRenamingTool", "1.1.2", "all"
+    "tiny-remapper": ToolSpec(
+        "https://maven.fabricmc.net", "net.fabricmc", "tiny-remapper", "0.14.0",
+        "9dbaf8030981338373abe029cd9c07732bff437887a56de1735ba2c3c76b0acf", "fat",
     ),
-    "tiny-remapper": ToolSpec(FABRIC_MAVEN, "net.fabricmc", "tiny-remapper", "0.14.0", "fat"),
-    # Needs a Java 17+ runtime to *execute* — our other tools run fine on
-    # the ancient JRE 8 this dev machine happens to have, but Vineflower's
-    # own class files are compiled to a newer bytecode target. See
-    # find_local_jdk_java() / decompile.py for how that's handled.
-    "vineflower": ToolSpec(MAVEN_CENTRAL, "org.vineflower", "vineflower", "1.12.0"),
+    "vineflower": ToolSpec(
+        "https://repo1.maven.org/maven2", "org.vineflower", "vineflower", "1.12.0",
+        "1dfcfe974395734fa467ce620661c7623d05ba83670de0529b1fbd63ff548b9d",
+    ),
 }
 
-DEFAULT_JDK_DIR = Path(__file__).resolve().parent.parent / "jdk"
+_JAVA_EXE = "java.exe" if os.name == "nt" else "java"
 
 
-def find_local_jdk_java(major_version: int, jdk_dir: Path = DEFAULT_JDK_DIR) -> Path | None:
-    """Looks for a locally-extracted portable JDK matching the given major
-    version under jdk_dir (e.g. jdk/jdk-17.0.20+8/, from a manual Temurin
-    zip extraction — see README), and returns the path to its java
-    executable, or None if nothing matching is there. Deliberately doesn't
-    fall back to searching PATH/JAVA_HOME: this project's other tools rely
-    on a specific already-working `java` on PATH (which may be an old JRE),
-    so callers that need a newer runtime should be explicit about it rather
-    than risk silently picking up the wrong one."""
-    if not jdk_dir.exists():
-        return None
-    prefix = f"jdk-{major_version}."
-    exe_name = "java.exe" if os.name == "nt" else "java"
-    for entry in sorted(jdk_dir.iterdir()):
-        if entry.is_dir() and entry.name.startswith(prefix):
-            candidate = entry / "bin" / exe_name
-            if candidate.exists():
-                return candidate
-    return None
+def _java_home_version(java_home: Path) -> int | None:
+    """Major version from a JDK's own `release` file, else its folder name."""
+    try:
+        text = (java_home / "release").read_text(encoding="utf-8", errors="replace")
+        m = re.search(r'JAVA_VERSION="(?:1\.)?(\d+)', text)
+    except OSError:
+        m = re.search(r"jdk-?(?:1\.)?(\d+)", java_home.name)
+    return int(m.group(1)) if m else None
 
 
-def _sha1(data: bytes) -> str:
-    return hashlib.sha1(data).hexdigest()
+def find_java(min_version: int, jdk_dir: Path = DEFAULT_JDK_DIR) -> Path | None:
+    """The oldest available Java that is at least min_version, from portable
+    JDKs under jdk_dir, then JAVA_HOME and PATH. Oldest, because Gradle and
+    Loom lag behind brand-new Java releases."""
+    homes = [h for d in sorted(jdk_dir.glob("*")) for h in (d, d / "Contents" / "Home")]
+    if os.environ.get("JAVA_HOME"):
+        homes.append(Path(os.environ["JAVA_HOME"]))
+    on_path = shutil.which("java")
+    if on_path:
+        homes.append(Path(on_path).resolve().parent.parent)
+
+    found = []
+    for home in homes:
+        exe = home / "bin" / _JAVA_EXE
+        version = _java_home_version(home) if exe.exists() else None
+        if version is not None and version >= min_version:
+            found.append((version, exe))
+    return min(found, key=lambda f: f[0])[1] if found else None
 
 
-def ensure_tool(name: str, tools_dir: Path = DEFAULT_TOOLS_DIR, *, force: bool = False) -> Path:
+def ensure_tool(name: str, tools_dir: Path = DEFAULT_TOOLS_DIR) -> Path:
     """Downloads (if not already present) and integrity-checks a tool jar,
     returning its local path."""
     if name not in TOOL_SPECS:
         raise KeyError(f"unknown tool '{name}', known tools: {sorted(TOOL_SPECS)}")
     spec = TOOL_SPECS[name]
     dest = tools_dir / spec.jar_filename
-
-    if dest.exists() and not force:
-        return dest
-
-    data = fetch_bytes_nocache(spec.url)
-
-    # Some sha1 sidecars are "<hash>", others are "<hash>  <filename>" —
-    # the hash is always the first whitespace-separated token either way.
-    sha1_sidecar = fetch_text_best_effort(spec.url + ".sha1")
-    expected_sha1 = sha1_sidecar.split()[0] if sha1_sidecar else None
-    if expected_sha1 is not None:
-        actual_sha1 = _sha1(data)
-        if actual_sha1 != expected_sha1:
-            raise ToolIntegrityError(
-                f"{spec.jar_filename}: sha1 mismatch — expected {expected_sha1}, "
-                f"got {actual_sha1}. Refusing to save/run this file."
-            )
-
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(data)
+    fetch_bytes(spec.url, dest, checksum=spec.sha256)
     return dest
 
 
@@ -135,14 +109,12 @@ def run_tool(
     args: list[str],
     tools_dir: Path = DEFAULT_TOOLS_DIR,
     *,
-    check: bool = True,
-    java_executable: str | Path = "java",
-    **subprocess_kwargs,
+    java_executable: str | Path | None = None,
 ) -> subprocess.CompletedProcess:
-    """Ensures the tool is downloaded, then runs `<java_executable> -jar
-    <tool> <args>`. Defaults to whatever `java` resolves to on PATH; pass an
-    explicit path (see find_local_jdk_java) for tools needing a specific
-    runtime version, like Vineflower needing 17+."""
-    jar_path = ensure_tool(name, tools_dir)
-    cmd = [str(java_executable), "-jar", str(jar_path), *args]
-    return subprocess.run(cmd, check=check, capture_output=True, text=True, **subprocess_kwargs)
+    """Ensures the tool is downloaded, then runs `java -jar <tool> <args>`.
+    The caller checks the return code."""
+    java = java_executable or find_java(8) or "java"
+    cmd = [str(java), "-jar", str(ensure_tool(name, tools_dir)), *args]
+    return subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace"
+    )
